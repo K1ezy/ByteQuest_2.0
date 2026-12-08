@@ -216,6 +216,7 @@ export type CoverageBucket = {
   graded: number;
   proportions?: { no_submission: number | null; ungraded: number | null; graded: number | null } | null;
   ungraded_breakdown?: { failed: number; pending: number } | null;
+  no_submission_breakdown?: { abandoned: number; start_status_unknown: number } | null;
   first_submission_pass_rate: number | null;
   median_prior_graded_attempts?: {
     no_submission: number | null;

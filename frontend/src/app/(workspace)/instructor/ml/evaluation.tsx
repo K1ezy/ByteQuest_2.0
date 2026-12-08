@@ -363,12 +363,15 @@ function CoverageRows({ rows }: { rows: { label: string; bucket: CoverageBucket 
         const ungradedDetail = bucket.ungraded_breakdown
           ? ` (${bucket.ungraded_breakdown.failed} failed, ${bucket.ungraded_breakdown.pending} pending)`
           : "";
+        const noSubDetail = bucket.no_submission_breakdown
+          ? ` (${bucket.no_submission_breakdown.abandoned} abandoned, ${bucket.no_submission_breakdown.start_status_unknown} start unknown)`
+          : "";
         return (
           <tr key={label}>
             <th scope="row">{label}</th>
             <td data-label="Assigned">{bucket.assigned}</td>
             <td data-label="Graded">{bucket.graded} ({percent(bucket.proportions?.graded)})</td>
-            <td data-label="No submission">{bucket.no_submission} ({percent(bucket.proportions?.no_submission)})</td>
+            <td data-label="No submission">{bucket.no_submission} ({percent(bucket.proportions?.no_submission)}){noSubDetail}</td>
             <td data-label="Ungraded">{bucket.ungraded} ({percent(bucket.proportions?.ungraded)}){ungradedDetail}</td>
             <td data-label="Pass rate">{percent(bucket.first_submission_pass_rate)}</td>
           </tr>

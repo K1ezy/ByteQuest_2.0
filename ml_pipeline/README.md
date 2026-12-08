@@ -56,8 +56,16 @@ At release, capture one roster for each required Workshop challenge:
 ```
 
 The capture records the current consenting Workshop members under research codes
-and refuses to replace the same roster. Keep it private. After the grading cutoff,
-pass each captured CSV with a separate `--roster` flag:
+along with the challenge's at-assignment `topic_concept` and `difficulty_level`,
+and refuses to replace the same roster. Keep it private. To record a mid-pilot
+roster addition or withdrawal with its effective timestamp, append an event to
+the frozen roster CSV:
+
+```powershell
+.venv\Scripts\python -m scripts.export_ml_dataset --research-approved --record-roster-change <roster-csv> --student-code <rs_...> --roster-event added|withdrawn --effective-at <ISO-8601-time-with-offset>
+```
+
+After the grading cutoff, pass each captured CSV with a separate `--roster` flag:
 
 ```powershell
 .venv\Scripts\python -m scripts.export_ml_dataset --research-approved --out <private-pilot-dir> --roster <roster-csv>
@@ -69,7 +77,7 @@ The exporter writes these files under the output directory:
 | --- | --- |
 | `data/attempts.csv` | One row per graded, non-exam attempt. `created_at` is when the grade was recorded. `submitted_at` comes from the linked official submission job and is blank when unavailable. |
 | `data/hints.csv` | One row per hint reveal. |
-| `data/assignment_coverage.csv` | One row per consenting assigned learner and required challenge, with `topic_concept`, `difficulty_level`, `prior_graded_attempts`, `prior_graded_tasks`, and `no_submission`, `ungraded`, or `graded` status. Sample runs do not count as official submissions. The audit separates known failed jobs from pending ungraded assignments. |
+| `data/assignment_coverage.csv` | One row per active consenting assigned learner and required challenge, carrying the at-assignment `topic_concept` and `difficulty_level` frozen at release, `roster_event`, `effective_at`, `prior_graded_attempts`, `prior_graded_tasks`, `status` (`no_submission`, `ungraded`, or `graded`), `grading_state` (separating known failed jobs from pending ungraded assignments), and `start_status` (`abandoned` only when a sample run, hint reveal, or saved code draft is documented during the window; otherwise `unknown`). Sample runs do not count as official submissions. |
 | `ten_model_inputs/ten_model_inputs.csv` | The first valid official outcome and ten inputs for each timing-verified target in the reconciled roster. |
 
 `ten_model_inputs.csv` is the readable copy of exactly what the two models see.

@@ -41,7 +41,9 @@ from sqlalchemy import text
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from scripts.pilot_roster import COVERAGE_SQL, LATEST_CONSENT_SQL, freeze_roster, read_rosters, timestamp
+from scripts.pilot_roster import (
+    COVERAGE_SQL, LATEST_CONSENT_SQL, freeze_roster, read_rosters, record_roster_change, timestamp,
+)
 
 ML_PIPELINE = Path(__file__).resolve().parents[2] / "ml_pipeline"
 sys.path.insert(0, str(ML_PIPELINE.parent))
@@ -153,12 +155,26 @@ def main() -> None:
     parser.add_argument("--deadline", type=timestamp, help="ISO 8601 submission cutoff with timezone.")
     parser.add_argument("--grading-cutoff", type=timestamp, help="ISO 8601 grading review cutoff with timezone.")
     parser.add_argument("--roster", type=Path, action="append", help="Reconcile a frozen roster CSV. Repeat for each challenge.")
+    parser.add_argument("--record-roster-change", type=Path, help="Append an addition or withdrawal to a frozen roster CSV.")
+    parser.add_argument("--student-code", help="Research code (rs_...) for --record-roster-change.")
+    parser.add_argument("--roster-event", choices=("added", "withdrawn"), help="Roster change type.")
+    parser.add_argument("--effective-at", type=timestamp, help="ISO 8601 effective time with timezone for --record-roster-change.")
     args = parser.parse_args()
     if not args.research_approved:
         parser.error("Real student data needs --research-approved after institutional approval.")
     if not settings.RESEARCH_CONSENT_ACTIVE:
         parser.error("RESEARCH_CONSENT_ACTIVE is off, so the study is closed.")
+    change_fields = (args.record_roster_change, args.student_code, args.roster_event, args.effective_at)
     capture_fields = (args.freeze_activity, args.workshop_id, args.deadline, args.grading_cutoff)
+    if any(change_fields):
+        if not all(change_fields) or any(capture_fields) or args.roster:
+            parser.error("Recording a roster change needs --record-roster-change, --student-code, --roster-event, and --effective-at together.")
+        record_roster_change(
+            args.record_roster_change, student_code=args.student_code,
+            event=args.roster_event, effective_at=args.effective_at,
+        )
+        print(f"Recorded roster {args.roster_event} for {args.student_code} in {args.record_roster_change}.")
+        return
     if any(capture_fields):
         if not all(capture_fields) or args.roster:
             parser.error("Freezing needs activity, Workshop, deadline and grading cutoff together.")

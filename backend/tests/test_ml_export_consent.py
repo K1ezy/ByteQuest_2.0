@@ -21,7 +21,9 @@ from app.services.usernames import starter_username
 from scripts import destroy_research_link, export_ml_dataset, pilot_roster
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ml_pipeline.train_compare import _validate_hint_frame, _validate_training_frame  # noqa: E402
+from ml_pipeline.train_compare import (  # noqa: E402
+    _coverage_report, _validate_coverage, _validate_hint_frame, _validate_training_frame,
+)
 
 
 pytestmark = pytest.mark.integration
@@ -196,8 +198,24 @@ def test_documented_exports_require_latest_current_consent(tmp_path: Path) -> No
                 assert (tmp_path / "ten_model_inputs" / "ten_model_inputs.csv").read_text(
                     encoding="utf-8").startswith("student_id,course_id,language,activity_id,first_submission_passed,")
 
-                # Capture a roster with no-submit, failed, pending, and graded assignments.
-                # The fifth learner is captured and then withdraws before export.
+                # Capture a roster with no-submit (abandoned vs unknown start), failed, pending, and graded assignments,
+                # plus mid-pilot roster addition and withdrawal and post-release metadata mutation.
+                late_student, dropped_student = uuid.uuid4(), uuid.uuid4()
+                for extra_id, tag in ((late_student, "late"), (dropped_student, "dropped")):
+                    connection.execute(text("INSERT INTO auth.users (id) VALUES (:id)"), {"id": extra_id})
+                    connection.execute(
+                        text("INSERT INTO public.profiles (id, pseudonym_id, username) VALUES (:id, :pseudonym, :username)"),
+                        {"id": extra_id, "pseudonym": f"synthetic-{tag}-{extra_id.hex}", "username": starter_username(extra_id)},
+                    )
+                    connection.execute(
+                        text("INSERT INTO public.research_consents (student_id, document_version, choice) VALUES (:id, :v, 'accepted')"),
+                        {"id": extra_id, "v": current_version},
+                    )
+                extra_codes = dict(connection.execute(
+                    text("SELECT student_id, code FROM bytequest_private.research_codes WHERE student_id = ANY(:ids)"),
+                    {"ids": [late_student, dropped_student]},
+                ).all())
+
                 owner, workshop, challenge = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
                 connection.execute(text("INSERT INTO auth.users (id) VALUES (:id)"), {"id": owner})
                 connection.execute(text("""
@@ -213,8 +231,8 @@ def test_documented_exports_require_latest_current_consent(tmp_path: Path) -> No
                 cutoff = now - timedelta(minutes=1)
                 connection.execute(text("""
                     INSERT INTO public.learning_activities
-                    (id, activity_type, language, topic_concept, course_id, review_status, opens_at, closes_at)
-                    VALUES (:id, 'challenge', 'python', 'loops', :course, 'published', :release, :deadline)
+                    (id, activity_type, language, topic_concept, difficulty_level, course_id, review_status, opens_at, closes_at)
+                    VALUES (:id, 'challenge', 'python', 'loops', 1, :course, 'published', :release, :deadline)
                 """), {"id": challenge, "course": course_id, "release": release, "deadline": deadline})
                 connection.execute(text("""
                     INSERT INTO public.workshop_activities (workshop_id, activity_id, added_at)
@@ -226,11 +244,30 @@ def test_documented_exports_require_latest_current_consent(tmp_path: Path) -> No
                         INSERT INTO public.workshop_members (workshop_id, profile_id, joined_at)
                         VALUES (:workshop, :student, :release)
                     """), {"workshop": workshop, "student": student, "release": release})
+                connection.execute(text("""
+                    INSERT INTO public.workshop_members (workshop_id, profile_id, joined_at)
+                    VALUES (:workshop, :student, :release)
+                """), {"workshop": workshop, "student": dropped_student, "release": release})
                 roster = tmp_path / "roster.csv"
                 assert pilot_roster.freeze_roster(
                     roster, activity_id=challenge, workshop_id=workshop, deadline=deadline,
                     grading_cutoff=cutoff, now=release, version=current_version, session_factory=session_factory,
-                ) == 5
+                ) == 6
+                # Mutate challenge metadata after release; reconciliation must keep the frozen at-assignment values.
+                connection.execute(text("""
+                    UPDATE public.learning_activities
+                    SET topic_concept = 'recursion', difficulty_level = 3
+                    WHERE id = :challenge
+                """), {"challenge": challenge})
+                # Record mid-pilot roster addition (never starts) and withdrawal (excluded before deadline).
+                pilot_roster.record_roster_change(
+                    roster, student_code=extra_codes[late_student], event="added",
+                    effective_at=release + timedelta(minutes=5),
+                )
+                pilot_roster.record_roster_change(
+                    roster, student_code=extra_codes[dropped_student], event="withdrawn",
+                    effective_at=release + timedelta(minutes=6),
+                )
                 consent("withdrawn", "withdrawn", current_version)
                 accepted_at = release + timedelta(minutes=2)
                 for label, status, sample in (
@@ -256,11 +293,23 @@ def test_documented_exports_require_latest_current_consent(tmp_path: Path) -> No
                     tmp_path, version=current_version, rosters=[roster], session_factory=session_factory
                 ) == (5, 4, 1)
                 coverage = pd.read_csv(tmp_path / "data" / "assignment_coverage.csv")
-                assert sorted(coverage["grading_state"]) == ["failed", "graded", "no_submission", "ungraded_at_cutoff"]
+                assert sorted(coverage["grading_state"]) == [
+                    "failed", "graded", "no_submission", "no_submission", "ungraded_at_cutoff",
+                ]
+                assert sorted(coverage["start_status"]) == [
+                    "abandoned", "submitted", "submitted", "submitted", "unknown",
+                ]
+                assert extra_codes[dropped_student] not in set(coverage["student_id"])
+                late_row = coverage.loc[coverage["student_id"].eq(extra_codes[late_student])].iloc[0]
+                assert late_row["roster_event"] == "added"
+                assert late_row["start_status"] == "unknown"
                 assert coverage["first_valid_attempt_id"].notna().sum() == 1
                 assert set(coverage["topic_concept"]) == {"loops"}
                 assert set(coverage["difficulty_level"]) == {1}
-                assert set(coverage["prior_graded_tasks"]) == {1}
+                summary = _coverage_report(_validate_coverage(coverage))
+                assert summary["overall"]["no_submission_breakdown"] == {
+                    "abandoned": 1, "start_status_unknown": 1,
+                }
                 exported = pd.read_csv(tmp_path / "data" / "attempts.csv")
                 recorded = exported.loc[exported["activity_type"].eq("challenge")].iloc[0]
                 assert pd.Timestamp(recorded["submitted_at"]) == accepted_at

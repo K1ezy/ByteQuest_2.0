@@ -176,6 +176,7 @@ def _coverage_bucket_only(raw: Any) -> dict[str, Any] | None:
         return None
     props = raw.get("proportions") if isinstance(raw.get("proportions"), dict) else {}
     ungraded = raw.get("ungraded_breakdown")
+    no_sub = raw.get("no_submission_breakdown")
     medians = raw.get("median_prior_graded_attempts") if isinstance(raw.get("median_prior_graded_attempts"), dict) else {}
     comp = raw.get("prior_history_comparison")
     clean_comp = None
@@ -201,6 +202,13 @@ def _coverage_bucket_only(raw: Any) -> dict[str, Any] | None:
         "ungraded_breakdown": (
             {"failed": ungraded.get("failed"), "pending": ungraded.get("pending")}
             if isinstance(ungraded, dict) else None
+        ),
+        "no_submission_breakdown": (
+            {
+                "abandoned": no_sub.get("abandoned"),
+                "start_status_unknown": no_sub.get("start_status_unknown"),
+            }
+            if isinstance(no_sub, dict) else None
         ),
         "first_submission_pass_rate": raw.get("first_submission_pass_rate"),
         "median_prior_graded_attempts": {

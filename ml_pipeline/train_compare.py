@@ -340,6 +340,7 @@ TABLE_KEY_COLUMNS = ("student_id", "course_id", "language", "activity_id", "firs
 LANGUAGES = ("python", "cpp", "java")
 ASSIGNMENT_STATES = ("no_submission", "ungraded", "graded")
 GRADING_STATES = ("no_submission", "failed", "ungraded_at_cutoff", "graded")
+START_STATES = ("submitted", "abandoned", "unknown")
 HISTORY_GROUP_NAMES = ("no_history", "below_minimum", "eligible")
 
 
@@ -384,6 +385,14 @@ def _validate_coverage(coverage: pd.DataFrame) -> pd.DataFrame:
         if not (expected == result["status"].to_numpy()).all():
             raise ValueError("Assignment coverage grading_state does not match status.")
         result["grading_state"] = states
+    if "start_status" in result.columns:
+        starts = result["start_status"].astype(str).str.strip()
+        if not starts.isin(START_STATES).all():
+            raise ValueError("Assignment coverage contains an unknown start_status.")
+        no_sub = result["status"].eq("no_submission")
+        if not (starts.eq("submitted").eq(~no_sub)).all():
+            raise ValueError("Assignment coverage start_status must be abandoned/unknown only when status is no_submission.")
+        result["start_status"] = starts
     if "difficulty_level" in result.columns:
         raw_diff = result["difficulty_level"]
         diffs = pd.to_numeric(raw_diff, errors="coerce")
@@ -822,6 +831,13 @@ def _coverage_bucket(rows: pd.DataFrame) -> dict[str, Any]:
             "failed": int(state_counts["failed"]),
             "pending": int(state_counts["ungraded_at_cutoff"]),
         }
+    no_submission_breakdown = None
+    if "start_status" in rows.columns:
+        start_counts = Counter(rows.loc[rows["status"].eq("no_submission"), "start_status"])
+        no_submission_breakdown = {
+            "abandoned": int(start_counts["abandoned"]),
+            "start_status_unknown": int(start_counts["unknown"]),
+        }
     without_mask = ~graded_mask
     has_tasks = "prior_graded_tasks" in rows.columns
 
@@ -853,6 +869,7 @@ def _coverage_bucket(rows: pd.DataFrame) -> dict[str, Any]:
             status: (float(counts[status] / total) if total else None) for status in ASSIGNMENT_STATES
         },
         "ungraded_breakdown": ungraded_breakdown,
+        "no_submission_breakdown": no_submission_breakdown,
         "first_submission_pass_rate": float(observed.mean()) if len(observed) else None,
         "median_prior_graded_attempts": {
             status: _median(rows.loc[rows["status"].eq(status), "prior_graded_attempts"])
