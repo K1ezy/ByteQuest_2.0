@@ -6,7 +6,7 @@ required by ``REQUIRED_COLUMNS``, plus one hint reveal per row with
 pipeline setup; those results are not empirical findings.
 
 Each prediction row is one learner and programming challenge at t0, the
-learner's first graded submission on it (Chapter 3, Algorithm 3).
+acceptance of the learner's first official submission that received a valid grade.
 Protocol: rows are partitioned 60/20/20 by student, so no student's records
 span partitions. Imputation, scaling and hyperparameter tuning see the training
 partition only; the winning model is chosen on the validation partition by
@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ from app.services.ml_predictor.thresholds import DECISION_THRESHOLD  # noqa: E40
 
 ARTIFACTS_DIR = Path(__file__).resolve().parent / "artifacts"
 RANDOM_SEED = 42
-MODEL_VERSION = "v3.0.0"
+MODEL_VERSION = "v3.1.0"
 DATASET_SOURCE_SYNTHETIC = "synthetic_bootstrap"
 DATASET_SOURCE_APPROVED = "approved_deidentified_csv"
 # Student-disjoint partition sizes; the test share is whatever remains.
@@ -119,6 +120,8 @@ DEFAULT_MIN_HISTORY = 3
 # Predeclared adequacy rule: below this the comparison is indicative only.
 MIN_TEST_LEARNERS = 6
 MIN_TEST_ROWS_PER_CLASS = 15
+# Chapter III recruitment target (~150 distinct consenting learners at a 20% test split).
+RECRUITMENT_GOAL_TEST_LEARNERS = 30
 BOOTSTRAP_RESAMPLES = 1000
 CONFIDENCE_LEVEL = 0.95
 INTERVAL_METRICS = (
@@ -263,6 +266,12 @@ def _validate_training_frame(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(
             "Every created_at value must be a valid timestamp for chronological training."
         )
+    if "submitted_at" in valid_rows:
+        raw = valid_rows["submitted_at"]
+        submitted = pd.to_datetime(raw, format="mixed", errors="coerce", utc=True)
+        if (raw.notna() & submitted.isna()).any() or (submitted > valid_rows["created_at"]).any():
+            raise ValueError("Official submission times must be valid and no later than the recorded grade.")
+        valid_rows["submitted_at"] = submitted
 
     languages = valid_rows["language"].str.casefold()
     if not languages.isin({"cpp", "python", "java"}).all():
@@ -328,6 +337,67 @@ def _validate_hint_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 TABLE_KEY_COLUMNS = ("student_id", "course_id", "language", "activity_id", "first_submission_passed")
+LANGUAGES = ("python", "cpp", "java")
+ASSIGNMENT_STATES = ("no_submission", "ungraded", "graded")
+GRADING_STATES = ("no_submission", "failed", "ungraded_at_cutoff", "graded")
+HISTORY_GROUP_NAMES = ("no_history", "below_minimum", "eligible")
+
+
+def _validate_coverage(coverage: pd.DataFrame) -> pd.DataFrame:
+    columns = {
+        "student_id", "course_id", "activity_id", "language", "status",
+        "first_valid_attempt_id", "first_submission_passed", "prior_graded_attempts",
+    }
+    _check_columns(coverage, columns, "Assignment coverage")
+    if (
+        coverage[["student_id", "course_id", "activity_id"]].isna().any().any()
+        or coverage.duplicated(["student_id", "course_id", "activity_id"]).any()
+        or not coverage["status"].isin(ASSIGNMENT_STATES).all()
+        or not coverage["language"].isin(LANGUAGES).all()
+    ):
+        raise ValueError("Assignment coverage needs unique research assignments and valid languages and statuses.")
+    _require_pseudonymous(coverage["student_id"].astype(str))
+    graded = coverage["status"].eq("graded")
+    if not (
+        coverage["first_valid_attempt_id"].notna().eq(graded).all()
+        and coverage["first_submission_passed"].notna().eq(graded).all()
+    ):
+        raise ValueError("Only graded assignments can have a valid attempt and a pass outcome.")
+    targets = coverage.loc[graded, "first_valid_attempt_id"]
+    if targets.duplicated().any():
+        raise ValueError("A graded attempt can supply only one pilot outcome.")
+    result = coverage.copy()
+    counts = pd.to_numeric(result["prior_graded_attempts"], errors="coerce")
+    if not (np.isfinite(counts) & counts.ge(0) & counts.mod(1).eq(0)).all():
+        raise ValueError("Assignment coverage needs non-negative whole counts of prior graded attempts.")
+    result["prior_graded_attempts"] = counts.astype(int)
+    if "prior_graded_tasks" in result.columns:
+        tasks = pd.to_numeric(result["prior_graded_tasks"], errors="coerce")
+        if not (np.isfinite(tasks) & tasks.ge(0) & tasks.mod(1).eq(0)).all():
+            raise ValueError("Assignment coverage needs non-negative whole counts of prior graded tasks.")
+        result["prior_graded_tasks"] = tasks.astype(int)
+    if "grading_state" in result.columns:
+        states = result["grading_state"].astype(str).str.strip()
+        if not states.isin(GRADING_STATES).all():
+            raise ValueError("Assignment coverage contains an unknown grading_state.")
+        expected = np.where(states.isin(["failed", "ungraded_at_cutoff"]), "ungraded", states)
+        if not (expected == result["status"].to_numpy()).all():
+            raise ValueError("Assignment coverage grading_state does not match status.")
+        result["grading_state"] = states
+    if "difficulty_level" in result.columns:
+        raw_diff = result["difficulty_level"]
+        diffs = pd.to_numeric(raw_diff, errors="coerce")
+        present = diffs.dropna()
+        if (raw_diff.notna() & diffs.isna()).any() or (
+            not present.empty and not (np.isfinite(present) & present.ge(1) & present.mod(1).eq(0)).all()
+        ):
+            raise ValueError("Assignment coverage difficulty_level must contain positive whole numbers or blanks.")
+        result["difficulty_level"] = diffs
+    if "topic_concept" in result.columns:
+        result["topic_concept"] = result["topic_concept"].map(
+            lambda value: None if pd.isna(value) or not str(value).strip() else str(value).strip()
+        )
+    return result
 
 
 def ten_model_input_table(
@@ -335,11 +405,12 @@ def ten_model_input_table(
     hints_df: pd.DataFrame | None = None,
     *,
     min_history: int = DEFAULT_MIN_HISTORY,
+    coverage_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """One row per learner and programming challenge at t0: keys, label, then the ten features.
 
-    t0 is the learner's first graded submission on the challenge, and the label
-    is whether that submission passed. Features use only the learner's attempts
+    t0 is the acceptance time of the first official submission with a valid
+    grade, and the label is whether that submission passed. Features use only the learner's attempts
     and hint reveals in the same course and language strictly before t0, so
     retries never become rows and never inform their own task. Quizzes are
     history, never targets. Cold-start rows (no prior history) stay in, with
@@ -353,20 +424,40 @@ def ten_model_input_table(
     if "exam_attempt_id" in valid_rows.columns and valid_rows["exam_attempt_id"].notna().any():
         raise ValueError("Training rows must exclude exam item attempts.")
     hints = _validate_hint_frame(hints_df) if hints_df is not None else pd.DataFrame(columns=sorted(HINT_COLUMNS))
+    timing = "submitted_at" if "submitted_at" in valid_rows else "created_at"
+    graded = None
+    if coverage_df is not None:
+        if timing != "submitted_at":
+            raise ValueError("A roster-scoped comparison requires official submission timestamps.")
+        coverage = _validate_coverage(coverage_df)
+        graded = coverage.loc[coverage["status"].eq("graded")].set_index("first_valid_attempt_id")
+        targets = valid_rows.loc[valid_rows["id"].isin(graded.index)].set_index("id").reindex(graded.index)
+        if (
+            targets[timing].isna().any()
+            or not targets["activity_type"].eq("challenge").all()
+            or not targets[["student_id", "course_id", "activity_id", "language"]].eq(
+                graded[["student_id", "course_id", "activity_id", "language"]],
+            ).all().all()
+            or targets["is_successful"].tolist() != graded["first_submission_passed"].map(_as_binary_label).tolist()
+        ):
+            raise ValueError("A pilot outcome does not match the corresponding timing-verified graded coding attempt.")
 
     rows: list[dict[str, Any]] = []
     for student_id, student_rows in valid_rows.groupby("student_id", sort=False):
         ordered = _sort_attempts(student_rows)
         student_hints = hints[hints["student_id"] == student_id]
-        first_attempts = ordered[ordered["activity_type"] == "challenge"].drop_duplicates(
-            ["course_id", "activity_id"], keep="first"
+        candidates = ordered.loc[ordered["activity_type"].eq("challenge") & ordered[timing].notna()]
+        if graded is not None:
+            candidates = candidates.loc[candidates["id"].isin(graded.index)]
+        first_attempts = candidates.sort_values([timing, "attempt_number", "id"], kind="stable").drop_duplicates(
+            ["course_id", "activity_id"], keep="first",
         )
         for _, target in first_attempts.iterrows():
             scope = (ordered["course_id"] == target["course_id"]) & (ordered["language"] == target["language"])
-            prior = ordered[scope & (ordered["created_at"] < target["created_at"])]
+            prior = ordered[scope & (ordered["created_at"] < target[timing])]
             features = extract_features_from_dataframe(
                 prior,
-                cutoff=target["created_at"],
+                cutoff=target[timing],
                 hint_reveals=student_hints[
                     (student_hints["course_id"] == target["course_id"])
                     & (student_hints["language"] == target["language"])
@@ -395,6 +486,10 @@ def prepare_ml_dataset(
     if df.empty:
         _validate_training_frame(df)  # raises the usual "no rows" error
     table = ten_model_input_table(df, hints_df, min_history=min_history)
+    return _model_arrays(table)
+
+
+def _model_arrays(table: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray]:
     if table.empty:
         raise ValueError("The dataset holds no programming-challenge submissions to predict.")
     X = table[list(FEATURE_NAMES)].astype(float).reset_index(drop=True)
@@ -518,7 +613,7 @@ def _build_pipeline(
     if model_name == "logreg":
         pipeline = Pipeline(
             [
-                ("imputer", SimpleImputer(strategy="median")),
+                ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
                 ("scaler", StandardScaler()),
                 (
                     "classifier",
@@ -530,7 +625,7 @@ def _build_pipeline(
     elif model_name == "random_forest":
         pipeline = Pipeline(
             [
-                ("imputer", SimpleImputer(strategy="median")),
+                ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
                 (
                     "classifier",
                     RandomForestClassifier(
@@ -579,6 +674,14 @@ def _point_metrics(y: np.ndarray, probabilities: np.ndarray) -> dict[str, float 
     }
 
 
+def _learner_resamples(groups: np.ndarray, count: int, seed: int):
+    rng = np.random.default_rng(seed)
+    rows_by_student = [np.flatnonzero(groups == student) for student in np.unique(groups)]
+    for _ in range(count):
+        picked = rng.integers(0, len(rows_by_student), len(rows_by_student))
+        yield np.concatenate([rows_by_student[index] for index in picked])
+
+
 def _bootstrap_intervals(
     y: np.ndarray,
     probabilities: np.ndarray,
@@ -594,14 +697,9 @@ def _bootstrap_intervals(
     it is skipped and counted rather than silently scored. The same seed gives
     every estimator the same resamples, so their intervals are paired.
     """
-    rng = np.random.default_rng(seed)
-    students = np.unique(groups)
-    rows_by_student = [np.flatnonzero(groups == student) for student in students]
     samples: dict[str, list[float]] = {name: [] for name in INTERVAL_METRICS}
     skipped = 0
-    for _ in range(n_resamples):
-        picked = rng.integers(0, len(students), len(students))
-        rows = np.concatenate([rows_by_student[index] for index in picked])
+    for rows in _learner_resamples(groups, n_resamples, seed):
         if len(np.unique(y[rows])) < 2:
             skipped += 1
             continue
@@ -629,10 +727,217 @@ def _adequacy(y: np.ndarray, groups: np.ndarray) -> dict[str, Any]:
     return {
         "min_test_learners": MIN_TEST_LEARNERS,
         "min_rows_per_class": MIN_TEST_ROWS_PER_CLASS,
+        "recruitment_goal_test_learners": RECRUITMENT_GOAL_TEST_LEARNERS,
         "test_learners": learners,
         "test_rows_per_class": rows_per_class,
         "met": learners >= MIN_TEST_LEARNERS and min(rows_per_class.values()) >= MIN_TEST_ROWS_PER_CLASS,
+        "recruitment_goal_met": learners >= RECRUITMENT_GOAL_TEST_LEARNERS,
     }
+
+
+def _paired_average_precision(y, probabilities, groups, n_resamples, seed) -> dict[str, Any]:
+    def difference(rows):
+        return float(average_precision_score(y[rows], probabilities["random_forest"][rows])
+                     - average_precision_score(y[rows], probabilities["logreg"][rows]))
+
+    comparisons = [
+        difference(rows) for rows in _learner_resamples(groups, n_resamples, seed)
+        if len(np.unique(y[rows])) == 2
+    ]
+    tail = (1 - CONFIDENCE_LEVEL) / 2 * 100
+    return {
+        "contrast": "random_forest_minus_logreg",
+        "difference": difference(np.arange(len(y))),
+        "interval": {"low": float(np.percentile(comparisons, tail)),
+                     "high": float(np.percentile(comparisons, 100 - tail))} if comparisons else None,
+        "level": CONFIDENCE_LEVEL,
+        "resamples_with_both_outcomes": len(comparisons),
+        "skipped_single_class": n_resamples - len(comparisons),
+        "indicative_only": not _adequacy(y, groups)["met"],
+    }
+
+
+def _group_metrics(y, probabilities, groups, group_labels, group_names) -> dict[str, Any]:
+    results = {}
+    for name in group_names:
+        selected = group_labels == name
+        group_y = y[selected]
+        counts = _adequacy(group_y, groups[selected])
+        results[name] = {
+            "adequacy": counts,
+            "first_submission_pass_rate": float(group_y.mean()) if len(group_y) else None,
+            "models": {
+                model: _point_metrics(group_y, values[selected]) for model, values in probabilities.items()
+            } if len(group_y) else {},
+        }
+    return results
+
+
+def _language_metrics(y, probabilities, groups, languages) -> dict[str, Any]:
+    return _group_metrics(y, probabilities, groups, languages, LANGUAGES)
+
+
+def _probability_reliability(y: np.ndarray, probabilities: np.ndarray) -> dict[str, Any]:
+    bins = []
+    assignments = np.minimum(np.floor(np.clip(probabilities, 0, 1) * 5).astype(int), 4)
+    for index in range(5):
+        selected = assignments == index
+        count = int(selected.sum())
+        bins.append({
+            "range": [index / 5, (index + 1) / 5],
+            "count": count,
+            "sparse": 0 < count < 5,
+            "mean_predicted": float(probabilities[selected].mean()) if count else None,
+            "observed_pass_rate": float(y[selected].mean()) if count else None,
+        })
+    return {"brier_score": float(brier_score_loss(y, probabilities)), "bins": bins}
+
+
+def _calibration_report(y_validation, validation_probabilities, test_y, test_probabilities, seed):
+    adequate = min(np.count_nonzero(y_validation == 0), np.count_nonzero(y_validation == 1)) >= 15
+    report = {"calibration_partition": "validation", "evaluation_partition": "test",
+              "min_validation_outcomes_per_class": 15, "models": {}}
+    for name, original in test_probabilities.items():
+        adjusted = None
+        if adequate:
+            sigmoid = LogisticRegression(C=1e6, random_state=seed)
+            sigmoid.fit(validation_probabilities[name].reshape(-1, 1), y_validation)
+            adjusted = sigmoid.predict_proba(original.reshape(-1, 1))[:, 1]
+        report["models"][name] = {
+            "original": _probability_reliability(test_y, original),
+            "sigmoid": _probability_reliability(test_y, adjusted) if adjusted is not None else None,
+        }
+    return report
+
+
+def _coverage_bucket(rows: pd.DataFrame) -> dict[str, Any]:
+    total = int(len(rows))
+    counts = Counter(rows["status"])
+    graded_mask = rows["status"].eq("graded")
+    observed = rows.loc[graded_mask, "first_submission_passed"].map(_as_binary_label)
+    ungraded_breakdown = None
+    if "grading_state" in rows.columns:
+        state_counts = Counter(rows["grading_state"])
+        ungraded_breakdown = {
+            "failed": int(state_counts["failed"]),
+            "pending": int(state_counts["ungraded_at_cutoff"]),
+        }
+    without_mask = ~graded_mask
+    has_tasks = "prior_graded_tasks" in rows.columns
+
+    def _median(series: pd.Series) -> float | None:
+        return float(series.median()) if len(series) else None
+
+    comparison: dict[str, Any] = {
+        "with_valid_grade": {
+            "count": int(graded_mask.sum()),
+            "median_prior_graded_attempts": _median(rows.loc[graded_mask, "prior_graded_attempts"]),
+            **(
+                {"median_prior_graded_tasks": _median(rows.loc[graded_mask, "prior_graded_tasks"])}
+                if has_tasks else {}
+            ),
+        },
+        "without_valid_grade": {
+            "count": int(without_mask.sum()),
+            "median_prior_graded_attempts": _median(rows.loc[without_mask, "prior_graded_attempts"]),
+            **(
+                {"median_prior_graded_tasks": _median(rows.loc[without_mask, "prior_graded_tasks"])}
+                if has_tasks else {}
+            ),
+        },
+    }
+    return {
+        "assigned": total,
+        **{status: int(counts[status]) for status in ASSIGNMENT_STATES},
+        "proportions": {
+            status: (float(counts[status] / total) if total else None) for status in ASSIGNMENT_STATES
+        },
+        "ungraded_breakdown": ungraded_breakdown,
+        "first_submission_pass_rate": float(observed.mean()) if len(observed) else None,
+        "median_prior_graded_attempts": {
+            status: _median(rows.loc[rows["status"].eq(status), "prior_graded_attempts"])
+            for status in ASSIGNMENT_STATES
+        },
+        "prior_history_comparison": comparison,
+    }
+
+
+def _coverage_report(
+    coverage: pd.DataFrame, *, min_history: int = DEFAULT_MIN_HISTORY
+) -> dict[str, Any]:
+    by_course: dict[str, dict[str, Any]] = {}
+    for (course, language), rows in coverage.groupby(["course_id", "language"], sort=True):
+        by_course.setdefault(str(course), {})[str(language)] = _coverage_bucket(rows)
+
+    history_col = "prior_graded_tasks" if "prior_graded_tasks" in coverage.columns else "prior_graded_attempts"
+    history_counts = coverage[history_col].to_numpy()
+    history_labels = np.where(
+        history_counts >= min_history,
+        "eligible",
+        np.where(history_counts == 0, "no_history", "below_minimum"),
+    )
+    by_prior_history_group = {
+        name: _coverage_bucket(coverage.iloc[np.flatnonzero(history_labels == name)])
+        for name in HISTORY_GROUP_NAMES
+    }
+
+    by_difficulty: dict[str, Any] = {}
+    if "difficulty_level" in coverage.columns:
+        populated = coverage.loc[coverage["difficulty_level"].notna()]
+        for level, rows in populated.groupby("difficulty_level", sort=True):
+            by_difficulty[str(int(level))] = _coverage_bucket(rows)
+
+    by_topic: dict[str, Any] = {}
+    if "topic_concept" in coverage.columns:
+        populated = coverage.loc[coverage["topic_concept"].notna()]
+        for topic, rows in populated.groupby("topic_concept", sort=True):
+            by_topic[str(topic)] = _coverage_bucket(rows)
+
+    return {
+        "overall": _coverage_bucket(coverage),
+        "history_basis": history_col,
+        "min_prior_tasks": min_history,
+        "by_course": by_course,
+        "by_prior_history_group": by_prior_history_group,
+        "by_difficulty": by_difficulty,
+        "by_topic": by_topic,
+    }
+
+
+def _write_reliability_diagram(path: Path, report: dict[str, Any], *, synthetic: bool) -> None:
+    svg = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 355" role="img" '
+           'aria-label="Reliability diagrams on held-out test learners">',
+           '<rect width="760" height="355" fill="white"/>',
+           '<g font-family="sans-serif" font-size="13" fill="#192a32">']
+    for panel, (name, label) in enumerate((("logreg", "Logistic Regression"), ("random_forest", "Random Forest"))):
+        left, top, size = 75 + 370 * panel, 39, 237
+        bottom = top + size
+        svg.extend([
+            f'<text x="{left}" y="22" font-weight="bold">{label}</text>',
+            f'<path d="M {left} {top} V {bottom} H {left + size}" fill="none" stroke="#435965"/>',
+            f'<path d="M {left} {bottom} L {left + size} {top}" fill="none" stroke="#687c86" stroke-dasharray="4 4"/>',
+            f'<text x="{left + 36}" y="{bottom + 34}">Mean predicted pass probability</text>',
+            f'<text transform="translate({left - 43} {bottom - 25}) rotate(-90)">Observed pass proportion</text>',
+            f'<text x="{left - 11}" y="{bottom + 16}">0</text><text x="{left + size}" y="{bottom + 16}">1</text>',
+            f'<text x="{left - 13}" y="{top + 5}">1</text>',
+        ])
+        for key, color, legend in (("original", "#14645f", "Original"), ("sigmoid", "#a24b10", "Sigmoid")):
+            reliability = report["models"][name][key]
+            if reliability is None:
+                continue
+            points = [(left + size * b["mean_predicted"], bottom - size * b["observed_pass_rate"], b)
+                      for b in reliability["bins"] if b["count"]]
+            coords = " ".join(f"{x:.2f},{y:.2f}" for x, y, _ in points)
+            svg.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2"/>')
+            for x, y, bucket in points:
+                svg.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="4" fill="{color}">'
+                           f'<title>{legend}, n={bucket["count"]}</title></circle>')
+            legend_x = left if key == "original" else left + 138
+            svg.append(f'<text x="{legend_x}" y="{bottom + 56}" fill="{color}">{legend}</text>')
+    if synthetic:
+        svg.append('<text x="75" y="349">Synthetic rehearsal only</text>')
+    svg.append("</g></svg>")
+    path.write_text("\n".join(svg), encoding="utf-8")
 
 
 def _evaluate_partition(
@@ -809,6 +1114,7 @@ def run_training_and_comparison(
     df: pd.DataFrame,
     *,
     hints_df: pd.DataFrame | None = None,
+    coverage_df: pd.DataFrame | None = None,
     artifacts_dir: Path | str | None = None,
     dataset_source: str,
     n_jobs: int = 1,
@@ -831,7 +1137,13 @@ def run_training_and_comparison(
             f"dataset_source must be {DATASET_SOURCE_SYNTHETIC!r} or "
             f"{DATASET_SOURCE_APPROVED!r}."
         )
-    X, y, groups, live_eligible = prepare_ml_dataset(df, hints_df, min_history=min_history)
+    if dataset_source == DATASET_SOURCE_APPROVED and ("submitted_at" not in df or coverage_df is None):
+        raise ValueError("Approved comparisons require official submitted_at timestamps and frozen-roster coverage.")
+    if df.empty:
+        _validate_training_frame(df)
+    coverage = _validate_coverage(coverage_df) if coverage_df is not None else None
+    table = ten_model_input_table(df, hints_df, min_history=min_history, coverage_df=coverage)
+    X, y, groups, live_eligible = _model_arrays(table)
     partitions = split_students_disjoint(y, groups, seed=seed)
     train_rows = partitions["train"]
     train_X = X.iloc[train_rows]
@@ -883,16 +1195,25 @@ def run_training_and_comparison(
         }
         for name, baseline in baselines.items()
     }
+    test_probabilities = {name: _probability_for_success(model, test_X) for name, model in estimators.items()}
+    model_probabilities = {name: test_probabilities[name] for name in trained_models}
     confidence_intervals = {
         name: _bootstrap_intervals(
-            test_y, _probability_for_success(model, test_X), test_groups,
+            test_y, values, test_groups,
             n_resamples=n_bootstrap, seed=seed,
         )
-        for name, model in estimators.items()
+        for name, values in test_probabilities.items()
     }
+    validation_rows = partitions["validation"]
+    validation_probabilities = {
+        name: _probability_for_success(model, X.iloc[validation_rows]) for name, model in trained_models.items()
+    }
+    calibration = _calibration_report(y[validation_rows], validation_probabilities, test_y, model_probabilities, seed)
     # Supplementary only: the same frozen estimators on the test rows a live
     # forecast would have covered. It never informs tuning or selection.
     eligible = live_eligible[test_rows]
+    test_history = np.where(eligible, "eligible_at_submission",
+                            np.where(test_X["prior_attempt_count"].to_numpy() == 0, "no_history", "below_minimum"))
     live_scores = {
         name: (
             _evaluate_partition(
@@ -929,9 +1250,15 @@ def run_training_and_comparison(
         "features": list(FEATURE_NAMES),
         "protocol": {
             "prediction_unit": (
-                "one row per learner and programming challenge at t0, the learner's first "
-                "graded submission on it; the label is whether that submission passed"
+                "one row per learner and challenge at the acceptance of the first official submission "
+                "with a valid grade; the label is whether that submission passed"
+                if "submitted_at" in df else
+                "one row per learner and challenge at the simulated first graded submission"
             ),
+            "roster_scoped": coverage is not None,
+            "unverified_challenge_attempt_rows": int(
+                (df["activity_type"].str.casefold().eq("challenge") & df["submitted_at"].isna()).sum()
+            ) if "submitted_at" in df else None,
             "history": (
                 "graded attempts and hint reveals in the same course and language strictly "
                 "before t0; hints on the target challenge never count"
@@ -941,7 +1268,8 @@ def run_training_and_comparison(
             ),
             "random_seed": seed,
             "preprocessing": (
-                "median imputation and scaling fitted on the training partition only"
+                "median imputation with missingness indicators (add_indicator=True) "
+                "and scaling fitted on the training partition only"
             ),
             "hyperparameter_tuning": (
                 "GridSearchCV over GroupKFold folds inside the training partition only"
@@ -991,7 +1319,18 @@ def run_training_and_comparison(
         "baselines": baseline_scores,
         "confidence_intervals": confidence_intervals,
         "adequacy": _adequacy(test_y, test_groups),
+        "paired_average_precision": _paired_average_precision(test_y, model_probabilities, test_groups, n_bootstrap, seed),
+        "by_language": _language_metrics(test_y, model_probabilities, test_groups,
+                                         table.iloc[test_rows]["language"].to_numpy()),
+        "calibration": calibration,
+        "assignment_coverage": (
+            _coverage_report(coverage, min_history=min_history) if coverage is not None else None
+        ),
         "supplementary": {
+            "pre_submission_history": _group_metrics(
+                test_y, model_probabilities, test_groups, test_history,
+                ("no_history", "below_minimum", "eligible_at_submission"),
+            ),
             "live_eligible": {
                 "min_prior_tasks": min_history,
                 "models": {name: live_scores[name] for name in trained_models},
@@ -1021,6 +1360,8 @@ def run_training_and_comparison(
         _atomic_joblib_dump(trained_models["logreg"], logreg_path)
         _atomic_joblib_dump(trained_models["random_forest"], rf_path)
         _atomic_json_write(metrics_path, metrics_summary)
+        _write_reliability_diagram(staging_dir / "reliability_diagram.svg", calibration,
+                                   synthetic=dataset_source == DATASET_SOURCE_SYNTHETIC)
         metadata = {
             "schema_version": 3,
             "model_version": model_version,
@@ -1050,6 +1391,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-csv", type=Path, help="CSV with one row per attempt and a student_id.")
     parser.add_argument("--hints-csv", type=Path, help="Approved hint-reveal export for the same pseudonymous students.")
+    parser.add_argument("--coverage-csv", type=Path, help="Reconciled pilot assignment coverage from the research export.")
     parser.add_argument(
         "--min-history",
         type=int,
@@ -1090,14 +1432,17 @@ def main() -> None:
             )
         if not args.data_csv.is_file():
             parser.error(f"CSV file not found: {args.data_csv}")
-        attempts = pd.read_csv(args.data_csv)
+        attempts = pd.read_csv(args.data_csv, dtype={"id": str})
         if not args.hints_csv or not args.hints_csv.is_file():
             parser.error("Approved training requires an existing --hints-csv file (headers only if no hints).")
+        if not args.coverage_csv or not args.coverage_csv.is_file():
+            parser.error("Approved pilot training requires the reconciled --coverage-csv from the frozen rosters.")
         hints = pd.read_csv(args.hints_csv)
+        coverage = pd.read_csv(args.coverage_csv, dtype={"first_valid_attempt_id": str})
         dataset_source = DATASET_SOURCE_APPROVED
     else:
-        if args.hints_csv:
-            parser.error("--hints-csv requires --data-csv.")
+        if args.hints_csv or args.coverage_csv:
+            parser.error("--hints-csv and --coverage-csv require --data-csv.")
         if args.research_approved:
             parser.error("--research-approved requires --data-csv.")
         print(
@@ -1105,11 +1450,13 @@ def main() -> None:
             "Do not report these metrics as empirical results."
         )
         attempts, hints = generate_synthetic_thesis_dataset(seed=args.seed)
+        coverage = None
         dataset_source = DATASET_SOURCE_SYNTHETIC
 
     results = run_training_and_comparison(
         attempts,
         hints_df=hints,
+        coverage_df=coverage,
         artifacts_dir=args.artifacts_dir,
         dataset_source=dataset_source,
         n_jobs=args.n_jobs,
@@ -1151,12 +1498,32 @@ def main() -> None:
             f"pr_auc={_format_metric(test['average_precision'])}, "
             f"brier={test['brier_score']:.3f}"
         )
+    paired = results["paired_average_precision"]
+    interval = paired["interval"]
+    interval_text = (
+        f"[{interval['low']:+.3f}, {interval['high']:+.3f}]" if interval else "n/a"
+    )
+    print(
+        f"Paired test delta AP (RF - LogReg): {paired['difference']:+.3f} "
+        f"(95% CI {interval_text}, n={paired['resamples_with_both_outcomes']} resamples)"
+    )
+    calibration = results["calibration"]["models"]
+    for model_name in ("logreg", "random_forest"):
+        orig_brier = calibration[model_name]["original"]["brier_score"]
+        sig = calibration[model_name]["sigmoid"]
+        sig_text = f"{sig['brier_score']:.3f}" if sig is not None else "omitted (validation < 15/class)"
+        print(f"Calibration [{model_name}] Brier: original={orig_brier:.3f}, sigmoid={sig_text}")
     adequacy = results["adequacy"]
     if not adequacy["met"]:
         print(
             f"INDICATIVE ONLY: the test partition has {adequacy['test_learners']} learners and "
             f"{adequacy['test_rows_per_class']} rows per class; the predeclared minimum is "
             f"{adequacy['min_test_learners']} learners and {adequacy['min_rows_per_class']} rows per class."
+        )
+    elif not adequacy["recruitment_goal_met"]:
+        print(
+            f"Minimum reporting floor met ({adequacy['test_learners']} test learners); "
+            f"pilot recruitment goal is {adequacy['recruitment_goal_test_learners']} held-out learners."
         )
 
 

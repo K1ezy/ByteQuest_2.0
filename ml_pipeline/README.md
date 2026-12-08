@@ -43,30 +43,46 @@ exposure but cannot prove that arbitrary identifiers are anonymous. The hint
 export carries who, where and when only: never the hint text, its source or
 the request key.
 
-The export script holds both queries and runs them for you. It reads
+The export script reads
 `RESEARCH_CONSENT_VERSION` from the backend settings, refuses to run while
 `RESEARCH_CONSENT_ACTIVE` is off, and needs `--research-approved` as the same
 operator attestation as the trainer. The latest consent event for each learner
 must accept that version: a past acceptance does not override a later decline
-or withdrawal. Run it from `backend/` with the database owner's `DATABASE_URL`:
+or withdrawal. Run it from `backend/` with the database owner's `DATABASE_URL`.
+At release, capture one roster for each required Workshop challenge:
 
 ```powershell
-.venv\Scripts\python -m scripts.export_ml_dataset --research-approved
+.venv\Scripts\python -m scripts.export_ml_dataset --research-approved --out <private-pilot-dir> --freeze-activity <activity-uuid> --workshop-id <workshop-uuid> --deadline <ISO-8601-time-with-offset> --grading-cutoff <ISO-8601-time-with-offset>
 ```
 
-It writes three files, all ignored by git:
+The capture records the current consenting Workshop members under research codes
+and refuses to replace the same roster. Keep it private. After the grading cutoff,
+pass each captured CSV with a separate `--roster` flag:
+
+```powershell
+.venv\Scripts\python -m scripts.export_ml_dataset --research-approved --out <private-pilot-dir> --roster <roster-csv>
+```
+
+The exporter writes these files under the output directory:
 
 | File | Contents |
 | --- | --- |
-| `ml_pipeline/data/attempts.csv` | One row per graded, non-exam attempt. Training input. |
-| `ml_pipeline/data/hints.csv` | One row per hint reveal. Training input. |
-| `ml_pipeline/ten_model_inputs/ten_model_inputs.csv` | One row per learner and programming challenge: `student_id` (research code), `course_id`, `language`, `activity_id`, `first_submission_passed` (the outcome), the ten inputs in `FEATURE_NAMES` order, and `live_eligible`. |
+| `data/attempts.csv` | One row per graded, non-exam attempt. `created_at` is when the grade was recorded. `submitted_at` comes from the linked official submission job and is blank when unavailable. |
+| `data/hints.csv` | One row per hint reveal. |
+| `data/assignment_coverage.csv` | One row per consenting assigned learner and required challenge, with `topic_concept`, `difficulty_level`, `prior_graded_attempts`, `prior_graded_tasks`, and `no_submission`, `ungraded`, or `graded` status. Sample runs do not count as official submissions. The audit separates known failed jobs from pending ungraded assignments. |
+| `ten_model_inputs/ten_model_inputs.csv` | The first valid official outcome and ten inputs for each timing-verified target in the reconciled roster. |
 
 `ten_model_inputs.csv` is the readable copy of exactly what the two models see.
 `train_compare.ten_model_input_table` builds it with the live predictor's
 feature code, and `prepare_ml_dataset` trains from the same table, so the file
-can't drift from training or serving. A blank input means the learner had no
-history for it yet; training fills it with the training-partition median.
+can't drift from training or serving. Use official submission acceptance as the
+offline cutoff. Only grades already recorded before that time may inform the
+snapshot. Missing acceptance timestamps do not produce a pilot target. A blank
+input means the learner had no history for that feature yet. Training fills it
+with the training-partition median and adds binary missingness indicators
+(`SimpleImputer(strategy="median", add_indicator=True)`) so cold-start records
+are distinguished from returning learners whose observed history happens to
+equal the median.
 The SQL is `ATTEMPTS_SQL` and `HINTS_SQL` in
 [`backend/scripts/export_ml_dataset.py`](../backend/scripts/export_ml_dataset.py).
 
@@ -91,9 +107,9 @@ quiz scores. Research consent must be on. From `backend/`:
 .venv\Scripts\python -m scripts.export_ml_dataset --research-approved
 ```
 
-The export then writes 1,200 ten-input rows. Each student's first challenge
-leaves the two error-rate inputs blank, because there is no earlier coding
-attempt to count. The seeder refuses any database that isn't on this machine,
+The historical four-section seeder writes simulated grade times without official
+submission jobs. The raw export is suitable for synthetic development only.
+The seeder refuses any database that isn't on this machine,
 reseeding replaces the scenario, and
 `.venv\Scripts\python -m scripts.seed_local_ml_scenario --remove` deletes it.
 Don't train this data with `--research-approved`: that labels the run as
@@ -102,7 +118,7 @@ approved research. Train it as a synthetic run instead, which goes to
 
 ```powershell
 cd ..
-backend\.venv\Scripts\python -c "import pandas as pd; from ml_pipeline.train_compare import run_training_and_comparison as run, DATASET_SOURCE_SYNTHETIC as S; run(pd.read_csv('ml_pipeline/data/attempts.csv'), hints_df=pd.read_csv('ml_pipeline/data/hints.csv'), dataset_source=S)"
+backend\.venv\Scripts\python ml_pipeline/train_compare.py
 ```
 
 Released exam results are not model features. Student Progress still shows
@@ -113,7 +129,7 @@ learner revealed a hint:
 
 ```powershell
 python -m pip install -r backend/requirements.txt
-python ml_pipeline/train_compare.py --data-csv .\ml_pipeline\data\attempts.csv --hints-csv .\ml_pipeline\data\hints.csv --research-approved
+python ml_pipeline/train_compare.py --data-csv <attempts-csv> --hints-csv <hints-csv> --coverage-csv <assignment-coverage-csv> --research-approved
 ```
 
 The script includes cold-start rows and writes both pipelines, model metadata,
@@ -122,8 +138,16 @@ metrics to an immutable `ml_pipeline/artifacts/runs/<model-version>/`
 directory. Files are staged and published as one completed run; metadata
 includes SHA-256 integrity hashes. Each run records its data source, feature
 schema, library version, sample and student counts, the full comparison
-protocol, and the evaluation results. It does not write an activation manifest
-or replace earlier runs.
+protocol, and the evaluation results. The pilot report adds language-specific
+metrics and counts, paired learner-bootstrap Average Precision differences,
+assignment coverage (with proportions, failed vs. pending ungraded counts,
+prior-history selection-bias comparisons, and descriptive difficulty/topic
+breakdowns), pre-submission history strata, and offline probability calibration.
+When validation has at least 15 observations of each outcome, fit the sigmoid on
+validation predictions only. See `reliability_diagram.svg` and the five-bin
+counts and Brier scores in `metrics_summary.json`. All aggregated sections are
+allowlisted for the instructor Model Evaluation view once an approved run is
+activated. Model activation remains a separate step.
 
 ## Comparison protocol
 
@@ -137,7 +161,8 @@ Every run follows the protocol the thesis reports, and records it under
 - **Features.** The manuscript's ten features, in `FEATURE_NAMES` order, from
   graded attempts and hint reveals in the same course and language strictly
   before t0. Hints on the target challenge never count. A value that has no
-  history is left blank and filled by the training-partition median.
+  history is left blank and filled by the training-partition median alongside
+  explicit binary missingness indicators (`add_indicator=True`).
 - **Split.** Rows are partitioned 60/20/20 into train, validation and test by
   `student_id`, so no student's records span partitions. Students are dealt out
   from one seeded permutation stream (`--seed`, default 42), and candidate

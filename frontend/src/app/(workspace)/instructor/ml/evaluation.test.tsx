@@ -278,3 +278,107 @@ it("says plainly when the adequacy check is met", () => {
   expect(screen.getByText(/Adequacy check met: the test partition has 10 learners/)).toBeTruthy();
   expect(screen.queryByText(/Indicative only/)).toBeNull();
 });
+
+it("renders paired comparison, calibration, language breakdown, cold-start strata and coverage on test partition only", () => {
+  const manuscriptReport = {
+    ...phaseB,
+    adequacy: {
+      ...phaseB.adequacy,
+      recruitment_goal_test_learners: 30,
+      test_learners: 10,
+      met: true,
+      recruitment_goal_met: false,
+    },
+    paired_average_precision: {
+      contrast: "random_forest_minus_logreg",
+      difference: 0.045,
+      interval: { low: -0.012, high: 0.102 },
+      level: 0.95,
+      resamples_with_both_outcomes: 998,
+      skipped_single_class: 2,
+      indicative_only: false,
+    },
+    by_language: {
+      python: {
+        adequacy: { test_learners: 6, test_rows_per_class: { successful: 12, unsuccessful: 8 } },
+        first_submission_pass_rate: 0.6,
+        models: {
+          logreg: { accuracy: 0.7, precision: 0.7, recall: 0.7, f1_score: 0.7, roc_auc: 0.72, average_precision: 0.74, brier_score: 0.2 },
+          random_forest: { accuracy: 0.75, precision: 0.75, recall: 0.75, f1_score: 0.75, roc_auc: 0.78, average_precision: 0.79, brier_score: 0.18 },
+        },
+      },
+      cpp: {
+        adequacy: { test_learners: 0, test_rows_per_class: { successful: 0, unsuccessful: 0 } },
+        first_submission_pass_rate: null,
+        models: {},
+      },
+    },
+    calibration: {
+      calibration_partition: "validation",
+      evaluation_partition: "test",
+      min_validation_outcomes_per_class: 15,
+      models: {
+        logreg: {
+          original: {
+            brier_score: 0.21,
+            bins: [{ range: [0.6, 0.8], count: 4, sparse: true, mean_predicted: 0.71, observed_pass_rate: 0.75 }],
+          },
+          sigmoid: null,
+        },
+      },
+    },
+    assignment_coverage: {
+      overall: {
+        assigned: 20,
+        no_submission: 4,
+        ungraded: 2,
+        graded: 14,
+        proportions: { no_submission: 0.2, ungraded: 0.1, graded: 0.7 },
+        ungraded_breakdown: { failed: 1, pending: 1 },
+        first_submission_pass_rate: 0.5,
+        prior_history_comparison: {
+          with_valid_grade: { count: 14, median_prior_graded_attempts: 4 },
+          without_valid_grade: { count: 6, median_prior_graded_attempts: 1 },
+        },
+      },
+      by_course: {},
+      by_prior_history_group: {
+        no_history: { assigned: 5, no_submission: 2, ungraded: 0, graded: 3, proportions: { no_submission: 0.4, ungraded: 0, graded: 0.6 }, first_submission_pass_rate: 0.333 },
+      },
+      by_difficulty: {
+        "2": { assigned: 10, no_submission: 2, ungraded: 1, graded: 7, proportions: { no_submission: 0.2, ungraded: 0.1, graded: 0.7 }, first_submission_pass_rate: 0.571 },
+      },
+      by_topic: {
+        loops: { assigned: 10, no_submission: 2, ungraded: 1, graded: 7, proportions: { no_submission: 0.2, ungraded: 0.1, graded: 0.7 }, first_submission_pass_rate: 0.571 },
+      },
+    },
+    supplementary: {
+      ...phaseB.supplementary,
+      pre_submission_history: {
+        no_history: {
+          adequacy: { test_learners: 4, test_rows_per_class: { successful: 2, unsuccessful: 2 } },
+          first_submission_pass_rate: 0.5,
+          models: {
+            logreg: { accuracy: 0.5, precision: 0.5, recall: 0.5, f1_score: 0.5, roc_auc: 0.5, average_precision: 0.5, brier_score: 0.25 },
+            random_forest: { accuracy: 0.75, precision: 0.75, recall: 0.75, f1_score: 0.75, roc_auc: 0.75, average_precision: 0.75, brier_score: 0.2 },
+          },
+        },
+      },
+    },
+  };
+  useApiReturning(evaluation({ offline: { status: "available", report: manuscriptReport } }));
+  render(<Page />);
+  expect(screen.getByText(/Recruitment goal for fuller classroom precision: 30 held-out learners/)).toBeTruthy();
+  expect(screen.getByText(/\+0\.045 \(95% learner-bootstrap interval: -0\.012 to \+0\.102/)).toBeTruthy();
+  expect(screen.getByText(/Sigmoid adjustment was omitted because validation had fewer than 15 records/)).toBeTruthy();
+  expect(screen.getByRole("table", { name: "Held-out test metrics by programming language" })).toBeTruthy();
+  expect(screen.getByRole("table", { name: "Held-out test metrics by pre-submission prior history" })).toBeTruthy();
+  expect(screen.getByRole("table", { name: "Assignment coverage counts, proportions and observed pass rates" })).toBeTruthy();
+  expect(screen.getByText(/1 failed, 1 pending/)).toBeTruthy();
+  expect(screen.getByText(/Difficulty level 2/)).toBeTruthy();
+  expect(screen.getByText(/Topic: loops/)).toBeTruthy();
+
+  fireEvent.change(screen.getByLabelText("Partition"), { target: { value: "validation" } });
+  expect(screen.queryByRole("table", { name: "Held-out test metrics by programming language" })).toBeNull();
+  expect(screen.queryByRole("table", { name: "Assignment coverage counts, proportions and observed pass rates" })).toBeNull();
+});

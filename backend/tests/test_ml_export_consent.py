@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.services.usernames import starter_username
-from scripts import destroy_research_link, export_ml_dataset
+from scripts import destroy_research_link, export_ml_dataset, pilot_roster
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ml_pipeline.train_compare import _validate_hint_frame, _validate_training_frame  # noqa: E402
@@ -195,6 +195,76 @@ def test_documented_exports_require_latest_current_consent(tmp_path: Path) -> No
                 assert (tmp_path / "data" / "hints.csv").read_text(encoding="utf-8").startswith("id,student_id")
                 assert (tmp_path / "ten_model_inputs" / "ten_model_inputs.csv").read_text(
                     encoding="utf-8").startswith("student_id,course_id,language,activity_id,first_submission_passed,")
+
+                # Capture a roster with no-submit, failed, pending, and graded assignments.
+                # The fifth learner is captured and then withdraws before export.
+                owner, workshop, challenge = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+                connection.execute(text("INSERT INTO auth.users (id) VALUES (:id)"), {"id": owner})
+                connection.execute(text("""
+                    INSERT INTO public.profiles (id, pseudonym_id, username, role)
+                    VALUES (:id, :pseudonym, :username, 'admin')
+                """), {"id": owner, "pseudonym": f"synthetic-owner-{owner.hex}", "username": starter_username(owner)})
+                connection.execute(text("""
+                    INSERT INTO public.workshops (id, name, language, join_code, created_by)
+                    VALUES (:id, 'Synthetic pilot Workshop', 'python', :code, :owner)
+                """), {"id": workshop, "code": uuid.uuid4().hex[:8].upper(), "owner": owner})
+                release = now - timedelta(minutes=20)
+                deadline = now - timedelta(minutes=3)
+                cutoff = now - timedelta(minutes=1)
+                connection.execute(text("""
+                    INSERT INTO public.learning_activities
+                    (id, activity_type, language, topic_concept, course_id, review_status, opens_at, closes_at)
+                    VALUES (:id, 'challenge', 'python', 'loops', :course, 'published', :release, :deadline)
+                """), {"id": challenge, "course": course_id, "release": release, "deadline": deadline})
+                connection.execute(text("""
+                    INSERT INTO public.workshop_activities (workshop_id, activity_id, added_at)
+                    VALUES (:workshop, :challenge, :release)
+                """), {"workshop": workshop, "challenge": challenge, "release": release})
+                for label, (student, _) in students.items():
+                    consent(label, "accepted", current_version)
+                    connection.execute(text("""
+                        INSERT INTO public.workshop_members (workshop_id, profile_id, joined_at)
+                        VALUES (:workshop, :student, :release)
+                    """), {"workshop": workshop, "student": student, "release": release})
+                roster = tmp_path / "roster.csv"
+                assert pilot_roster.freeze_roster(
+                    roster, activity_id=challenge, workshop_id=workshop, deadline=deadline,
+                    grading_cutoff=cutoff, now=release, version=current_version, session_factory=session_factory,
+                ) == 5
+                consent("withdrawn", "withdrawn", current_version)
+                accepted_at = release + timedelta(minutes=2)
+                for label, status, sample in (
+                    ("accepted", "completed", False), ("renewed", "completed", True),
+                    ("old", "failed", False), ("none", "queued", False),
+                ):
+                    job = uuid.uuid4()
+                    connection.execute(text("""
+                        INSERT INTO public.submission_jobs
+                        (id, student_id, activity_id, idempotency_key, source_code,
+                         dry_run_only, status, created_at, updated_at)
+                        VALUES (:id, :student, :challenge, :key, 'synthetic', :sample, :status, :accepted, :cutoff)
+                    """), {"id": job, "student": students[label][0], "challenge": challenge, "key": str(job),
+                           "sample": sample, "status": status, "accepted": accepted_at, "cutoff": cutoff})
+                    if label == "accepted":
+                        connection.execute(text("""
+                            INSERT INTO public.activity_attempts
+                            (student_id, activity_id, submission_job_id, attempt_number,
+                             score_percentage, is_successful, created_at)
+                            VALUES (:student, :challenge, :job, 1, 100, true, :cutoff)
+                        """), {"student": students[label][0], "job": job, "challenge": challenge, "cutoff": cutoff})
+                assert export_ml_dataset.export(
+                    tmp_path, version=current_version, rosters=[roster], session_factory=session_factory
+                ) == (5, 4, 1)
+                coverage = pd.read_csv(tmp_path / "data" / "assignment_coverage.csv")
+                assert sorted(coverage["grading_state"]) == ["failed", "graded", "no_submission", "ungraded_at_cutoff"]
+                assert coverage["first_valid_attempt_id"].notna().sum() == 1
+                assert set(coverage["topic_concept"]) == {"loops"}
+                assert set(coverage["difficulty_level"]) == {1}
+                assert set(coverage["prior_graded_tasks"]) == {1}
+                exported = pd.read_csv(tmp_path / "data" / "attempts.csv")
+                recorded = exported.loc[exported["activity_type"].eq("challenge")].iloc[0]
+                assert pd.Timestamp(recorded["submitted_at"]) == accepted_at
+                assert pd.Timestamp(recorded["created_at"]) == cutoff
 
                 assert destroy_research_link.destroy(confirm=False, session_factory=session_factory) >= len(codes)
                 assert connection.execute(text("SELECT count(*) FROM bytequest_private.research_codes")).scalar_one() >= len(codes)

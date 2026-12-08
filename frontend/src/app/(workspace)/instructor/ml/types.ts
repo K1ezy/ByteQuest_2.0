@@ -153,6 +153,99 @@ export type PartitionScore = {
 
 export type PartitionReport = Partial<Record<"validation" | "test", PartitionScore>>;
 
+export type PointMetrics = {
+  accuracy: number;
+  precision: number;
+  recall: number;
+  f1_score: number;
+  roc_auc: number | null;
+  average_precision: number | null;
+  brier_score: number;
+};
+
+export type AdequacySummary = {
+  min_test_learners?: number;
+  min_rows_per_class?: number;
+  recruitment_goal_test_learners?: number;
+  test_learners?: number;
+  test_rows_per_class?: { successful?: number; unsuccessful?: number };
+  met?: boolean;
+  recruitment_goal_met?: boolean;
+};
+
+export type SubgroupMetrics = {
+  adequacy: AdequacySummary;
+  first_submission_pass_rate: number | null;
+  models: Record<string, PointMetrics>;
+};
+
+export type PairedAveragePrecision = {
+  contrast: string;
+  difference: number;
+  interval: { low: number; high: number } | null;
+  level: number;
+  resamples_with_both_outcomes: number;
+  skipped_single_class: number;
+  indicative_only: boolean;
+};
+
+export type ReliabilityBin = {
+  range: [number, number];
+  count: number;
+  sparse: boolean;
+  mean_predicted: number | null;
+  observed_pass_rate: number | null;
+};
+
+export type ReliabilitySummary = {
+  brier_score: number;
+  bins: ReliabilityBin[];
+};
+
+export type CalibrationReport = {
+  calibration_partition: string;
+  evaluation_partition: string;
+  min_validation_outcomes_per_class: number;
+  models: Record<string, { original: ReliabilitySummary | null; sigmoid: ReliabilitySummary | null }>;
+};
+
+export type CoverageBucket = {
+  assigned: number;
+  no_submission: number;
+  ungraded: number;
+  graded: number;
+  proportions?: { no_submission: number | null; ungraded: number | null; graded: number | null } | null;
+  ungraded_breakdown?: { failed: number; pending: number } | null;
+  first_submission_pass_rate: number | null;
+  median_prior_graded_attempts?: {
+    no_submission: number | null;
+    ungraded: number | null;
+    graded: number | null;
+  } | null;
+  prior_history_comparison?: {
+    with_valid_grade?: {
+      count: number;
+      median_prior_graded_attempts: number | null;
+      median_prior_graded_tasks?: number | null;
+    };
+    without_valid_grade?: {
+      count: number;
+      median_prior_graded_attempts: number | null;
+      median_prior_graded_tasks?: number | null;
+    };
+  } | null;
+};
+
+export type AssignmentCoverageReport = {
+  overall: CoverageBucket | null;
+  history_basis?: string;
+  min_prior_tasks?: number;
+  by_course: Record<string, Record<string, CoverageBucket>>;
+  by_prior_history_group: Record<string, CoverageBucket>;
+  by_difficulty: Record<string, CoverageBucket>;
+  by_topic: Record<string, CoverageBucket>;
+};
+
 export type OfflineReport = {
   model_version: string;
   dataset_source: string;
@@ -161,7 +254,7 @@ export type OfflineReport = {
   n_samples: number;
   n_students: number;
   outcome_counts: { successful?: number; unsuccessful?: number };
-  protocol: Record<string, string | number>;
+  protocol: Record<string, string | number | boolean | null>;
   partitions: Record<string, { n_samples: number; n_students: number; positive_rate: number }>;
   selection: {
     winner: string;
@@ -175,14 +268,16 @@ export type OfflineReport = {
     level: number; n_resamples: number; skipped_single_class: number;
     metrics: Record<string, { low: number | null; high: number | null }>;
   }>;
-  /** The predeclared minimum-data rule (ML plan D7). */
-  adequacy?: {
-    min_test_learners?: number; min_rows_per_class?: number; test_learners?: number;
-    test_rows_per_class?: { successful?: number; unsuccessful?: number }; met?: boolean;
-  };
-  /** Test rows that meet the live minimum-history rule. Never used to choose the model. */
+  /** The predeclared minimum-data rule (ML plan D7) and recruitment goal. */
+  adequacy?: AdequacySummary;
+  paired_average_precision?: PairedAveragePrecision;
+  by_language?: Record<string, SubgroupMetrics>;
+  calibration?: CalibrationReport;
+  assignment_coverage?: AssignmentCoverageReport;
+  /** Test rows that meet the live minimum-history rule and pre-submission history strata. */
   supplementary?: {
     live_eligible?: { min_prior_tasks: number | null; models: Record<string, PartitionScore>; baselines: Record<string, PartitionScore> };
+    pre_submission_history?: Record<string, SubgroupMetrics>;
   };
 };
 

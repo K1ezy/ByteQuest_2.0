@@ -2942,6 +2942,7 @@ html[data-contrast="high"] .exam-preview-card.is-selected-card {
 .chat-pdf-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; min-width: 0; }
 .chat-pdf-row .chat-pdf-name { flex: 1 1 8rem; min-width: 0; max-height: 3em; overflow-y: auto; overflow-wrap: anywhere; margin: 0; }
 .chat-pdf-row .chat-pdf-action { min-height: 44px; max-width: 100%; white-space: normal; }
+.chat-pdf-notice { flex: 1 1 12rem; min-width: 0; margin: 0; color: var(--ink); font-size: .875rem; line-height: 1.4; overflow-wrap: anywhere; }
 .chat-pdf-error { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .chat-input {
   flex: 1;
@@ -3512,9 +3513,18 @@ a.ws-stat-card:hover { border-color: #b99bdc; box-shadow: 0 8px 22px rgb(61 32 1
   letter-spacing: .05em;
   text-align: left;
   text-transform: uppercase;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.ws-table td { padding: 12px; border-bottom: 1px solid var(--line); vertical-align: top; color: var(--ink); }
+.ws-table tbody th {
+  color: var(--ink);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  letter-spacing: normal;
+  text-transform: none;
+  background: transparent;
+}
+.ws-table td { padding: 12px; border-bottom: 1px solid var(--line); vertical-align: top; color: var(--ink); overflow-wrap: anywhere; }
 .ws-table tr:last-child td { border-bottom: 0; }
 .ws-table tbody tr:hover { background: var(--paper); }
 .ws-table strong { display: block; font-size: 13.5px; }
@@ -3635,7 +3645,7 @@ a.ws-stat-card:hover { border-color: #b99bdc; box-shadow: 0 8px 22px rgb(61 32 1
 .ml-tab:hover { color: var(--ink); }
 .ml-tab.is-active { color: var(--green-dark); border-bottom-color: var(--green); }
 .ml-tab:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
-.ml-chart-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.ml-chart-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); }
 .ws-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
 
 /* The learner drawer is the same dialog, docked to the right on wide screens;
@@ -3745,10 +3755,10 @@ a.ws-stat-card:hover { border-color: #b99bdc; box-shadow: 0 8px 22px rgb(61 32 1
   .ws-approve-summary dl > div, .ws-summary-list > div { grid-template-columns: 1fr; gap: 2px; }
   .ws-table:where(:not(.gradebook-table)) thead { display: none; }
   .ws-table:where(:not(.gradebook-table)),
-  .ws-table:where(:not(.gradebook-table)) :is(tbody, tr, td) { display: block; width: 100%; }
+  .ws-table:where(:not(.gradebook-table)) :is(tbody, tr, tbody th, td) { display: block; width: 100%; }
   .ws-table:where(:not(.gradebook-table)) tr { padding: 10px 12px; border-bottom: 1px solid var(--line); }
   .ws-table:where(:not(.gradebook-table)) tr:last-child { border-bottom: 0; }
-  .ws-table:where(:not(.gradebook-table)) td { padding: 6px 0; border: 0; }
+  .ws-table:where(:not(.gradebook-table)) :is(tbody th, td) { padding: 6px 0; border: 0; }
   .ws-table:where(:not(.gradebook-table)) td::before {
     content: attr(data-label);
     display: block;

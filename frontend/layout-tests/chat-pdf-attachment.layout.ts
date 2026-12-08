@@ -73,7 +73,12 @@ test("student PDF attached in the floating chat stays available on the full page
   await page.getByRole("button", { name: "Open Chat Assistant" }).click();
   const file = { name: filename, mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") };
   const floating = page.getByRole("dialog", { name: "Chat Assistant" });
-  await expect(floating.getByRole("button", { name: "Upload PDF" })).toBeVisible();
+  const upload = floating.getByRole("button", { name: "Upload PDF" });
+  const notice = "Choose a searchable PDF without student numbers, grades, or other sensitive personal information.";
+  await expect(upload).toBeVisible();
+  await expect(floating.getByText(notice)).toBeVisible();
+  await expect(upload).toHaveAccessibleDescription(notice);
+  await expectContentToFit(page, floating.locator(".chat-pdf-row"), [".chat-pdf-notice", "button"]);
   await floating.locator('input[type="file"]').setInputFiles(file);
   await expect(floating.locator(".chat-pdf-name")).toContainText(filename);
   await expectContentToFit(page, floating.locator(".chat-pdf-row"), [".chat-pdf-name", "button"]);
@@ -97,7 +102,8 @@ test("student PDF attached in the floating chat stays available on the full page
   expect(uploads).toBe(1);
 
   await page.reload();
-  await expect(chat.getByRole("button", { name: "Upload PDF" })).toBeVisible();
+  await expect(chat.getByText(notice)).toBeVisible();
+  await expect(chat.getByRole("button", { name: "Upload PDF" })).toHaveAccessibleDescription(notice);
   await expect(chat.locator(".chat-message")).toHaveCount(0);
   await chat.locator('input[type="file"]').setInputFiles(file);
   await expect(chat.getByRole("button", { name: "Generate quiz" })).toBeVisible();

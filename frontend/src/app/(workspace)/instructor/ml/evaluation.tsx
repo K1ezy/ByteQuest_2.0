@@ -10,7 +10,18 @@ import {
 import { formatDateTime } from "@/lib/workspace";
 import { InsightLineChart } from "@/components/insights/line-chart";
 import { Section, InlineError, InlineEmpty, RowSkeleton, StatStrip } from "@/components/instructor/course-ui";
-import { READINESS_MESSAGES, Evaluation, OfflineReport, PartitionScore, modelName } from "./types";
+import {
+  AssignmentCoverageReport,
+  CalibrationReport,
+  CoverageBucket,
+  Evaluation,
+  OfflineReport,
+  PairedAveragePrecision,
+  PartitionScore,
+  READINESS_MESSAGES,
+  SubgroupMetrics,
+  modelName,
+} from "./types";
 
 type Partition = "test" | "validation";
 
@@ -34,8 +45,30 @@ const METRIC_DEFINITIONS: { term: string; meaning: string }[] = [
   { term: "Brier score", meaning: "Average squared error of the probability itself. Lower is better." },
 ];
 
+const LANGUAGE_LABELS: Record<string, string> = {
+  python: "Python",
+  cpp: "C++",
+  java: "Java",
+};
+
+const HISTORY_STRATUM_LABELS: Record<string, string> = {
+  no_history: "Zero prior graded tasks (cold start)",
+  below_minimum: "Below live history minimum",
+  eligible_at_submission: "Live-eligible history",
+  eligible: "Live-eligible history",
+};
+
 function metric(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : value.toFixed(3);
+}
+
+function signedMetric(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(3)}`;
+}
+
+function percent(value: number | null | undefined): string {
+  return value === null || value === undefined ? "—" : `${(value * 100).toFixed(1)}%`;
 }
 
 export function CurveChart({
@@ -178,16 +211,228 @@ function AdequacyNotice({ adequacy }: { adequacy: OfflineReport["adequacy"] }) {
   const rows = adequacy.test_rows_per_class || {};
   const counts = `${adequacy.test_learners ?? 0} learners, with ${rows.successful ?? 0} passed and ${rows.unsuccessful ?? 0} not passed rows`;
   const minimum = `at least ${adequacy.min_test_learners ?? 6} learners and ${adequacy.min_rows_per_class ?? 15} rows of each outcome`;
+  const goal = adequacy.recruitment_goal_test_learners;
+  const goalNote = goal && !adequacy.recruitment_goal_met
+    ? ` Recruitment goal for fuller classroom precision: ${goal} held-out learners.`
+    : "";
   return adequacy.met
-    ? <p className="ws-muted">Adequacy check met: the test partition has {counts} ({minimum} are required).</p>
-    : <Notice tone="warning"><strong>Indicative only.</strong> The test partition has {counts}; {minimum} are needed for a reliable estimate.</Notice>;
+    ? <p className="ws-muted">Adequacy check met: the test partition has {counts} ({minimum} are required).{goalNote}</p>
+    : <Notice tone="warning"><strong>Indicative only.</strong> The test partition has {counts}; {minimum} are needed for a reliable estimate.{goalNote}</Notice>;
+}
+
+function PairedComparisonNotice({ paired }: { paired: PairedAveragePrecision | undefined }) {
+  if (!paired) return null;
+  const ci = paired.interval
+    ? `${signedMetric(paired.interval.low)} to ${signedMetric(paired.interval.high)}`
+    : "unavailable";
+  return (
+    <p className="ws-muted">
+      <strong>Paired test difference (Random forest minus Logistic regression Average Precision):</strong>{" "}
+      {signedMetric(paired.difference)} ({Math.round((paired.level ?? 0.95) * 100)}% learner-bootstrap interval: {ci},
+      from {paired.resamples_with_both_outcomes} resamples with both outcomes
+      {paired.skipped_single_class ? `; ${paired.skipped_single_class} single-class resamples skipped` : ""}).
+      {paired.indicative_only ? " Treat as preliminary." : ""}
+    </p>
+  );
+}
+
+function SubgroupTable({
+  heading,
+  description,
+  caption,
+  groups,
+  labels,
+}: {
+  heading: string;
+  description: string;
+  caption: string;
+  groups: Record<string, SubgroupMetrics> | undefined;
+  labels: Record<string, string>;
+}) {
+  const entries = Object.entries(groups || {});
+  if (!entries.length) return null;
+  return (
+    <>
+      <h3>{heading}</h3>
+      <p className="ws-muted">{description}</p>
+      <div className="ws-table-wrap">
+        <table className="ws-table">
+          <caption className="sr-only">{caption}</caption>
+          <thead>
+            <tr>
+              <th scope="col">Group</th>
+              <th scope="col">Learners</th>
+              <th scope="col">Valid outcomes</th>
+              <th scope="col">Pass rate</th>
+              <th scope="col">LogReg Acc / AP</th>
+              <th scope="col">RF Acc / AP</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map(([key, item]) => {
+              const rows = item.adequacy?.test_rows_per_class;
+              const total = (rows?.successful ?? 0) + (rows?.unsuccessful ?? 0);
+              const lr = item.models?.logreg;
+              const rf = item.models?.random_forest;
+              return (
+                <tr key={key}>
+                  <th scope="row">{labels[key] || key}</th>
+                  <td data-label="Learners">{item.adequacy?.test_learners ?? 0}</td>
+                  <td data-label="Valid outcomes">
+                    {total} ({rows?.successful ?? 0} pass / {rows?.unsuccessful ?? 0} not pass)
+                  </td>
+                  <td data-label="Pass rate">{percent(item.first_submission_pass_rate)}</td>
+                  <td data-label="LogReg Acc / AP">
+                    {lr ? `${metric(lr.accuracy)} / ${metric(lr.average_precision)}` : "—"}
+                  </td>
+                  <td data-label="RF Acc / AP">
+                    {rf ? `${metric(rf.accuracy)} / ${metric(rf.average_precision)}` : "—"}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function CalibrationSection({ calibration }: { calibration: CalibrationReport | undefined }) {
+  if (!calibration) return null;
+  const entries = Object.entries(calibration.models || {}).filter(([, entry]) => entry?.original);
+  if (!entries.length) return null;
+  const hasSigmoid = entries.some(([, entry]) => entry.sigmoid != null);
+  return (
+    <>
+      <h3>Probability calibration and reliability</h3>
+      <p className="ws-muted">
+        Offline reliability on untouched {calibration.evaluation_partition} learners across five equal-width probability bins.
+        {hasSigmoid
+          ? ` Sigmoid calibration was fitted on ${calibration.calibration_partition} scores only.`
+          : ` Sigmoid adjustment was omitted because ${calibration.calibration_partition} had fewer than ${calibration.min_validation_outcomes_per_class} records of at least one outcome.`}
+      </p>
+      <div className="ws-table-wrap">
+        <table className="ws-table">
+          <caption className="sr-only">Probability calibration Brier score and reliability bins</caption>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Probability set</th>
+              <th scope="col">Brier score</th>
+              <th scope="col">Populated bins (mean predicted vs. observed pass rate)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.flatMap(([name, entry]) =>
+              (["original", "sigmoid"] as const)
+                .filter((kind) => entry[kind] != null)
+                .map((kind) => {
+                  const summary = entry[kind]!;
+                  const populated = summary.bins.filter((bin) => bin.count > 0);
+                  return (
+                    <tr key={`${name}-${kind}`}>
+                      <th scope="row">{modelName(name)}</th>
+                      <td data-label="Probability set">{kind === "original" ? "Original" : "Sigmoid-calibrated"}</td>
+                      <td data-label="Brier score">{metric(summary.brier_score)}</td>
+                      <td data-label="Populated bins">
+                        {populated.length
+                          ? populated
+                              .map(
+                                (bin) =>
+                                  `${bin.range[0].toFixed(1)}–${bin.range[1].toFixed(1)}: ${metric(bin.mean_predicted)} vs ${metric(bin.observed_pass_rate)} (n=${bin.count}${bin.sparse ? ", sparse" : ""})`,
+                              )
+                              .join(" · ")
+                          : "—"}
+                      </td>
+                    </tr>
+                  );
+                }),
+            )}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function CoverageRows({ rows }: { rows: { label: string; bucket: CoverageBucket }[] }) {
+  return (
+    <>
+      {rows.map(({ label, bucket }) => {
+        const ungradedDetail = bucket.ungraded_breakdown
+          ? ` (${bucket.ungraded_breakdown.failed} failed, ${bucket.ungraded_breakdown.pending} pending)`
+          : "";
+        return (
+          <tr key={label}>
+            <th scope="row">{label}</th>
+            <td data-label="Assigned">{bucket.assigned}</td>
+            <td data-label="Graded">{bucket.graded} ({percent(bucket.proportions?.graded)})</td>
+            <td data-label="No submission">{bucket.no_submission} ({percent(bucket.proportions?.no_submission)})</td>
+            <td data-label="Ungraded">{bucket.ungraded} ({percent(bucket.proportions?.ungraded)}){ungradedDetail}</td>
+            <td data-label="Pass rate">{percent(bucket.first_submission_pass_rate)}</td>
+          </tr>
+        );
+      })}
+    </>
+  );
+}
+
+function CoverageSection({ coverage }: { coverage: AssignmentCoverageReport | undefined }) {
+  if (!coverage?.overall) return null;
+  const comp = coverage.overall.prior_history_comparison;
+  const rows: { label: string; bucket: CoverageBucket }[] = [
+    { label: "All frozen assignments", bucket: coverage.overall },
+    ...Object.entries(coverage.by_prior_history_group || {}).map(([key, bucket]) => ({
+      label: `Prior history: ${HISTORY_STRATUM_LABELS[key] || key}`,
+      bucket,
+    })),
+    ...Object.entries(coverage.by_difficulty || {}).map(([level, bucket]) => ({
+      label: `Difficulty level ${level}`,
+      bucket,
+    })),
+    ...Object.entries(coverage.by_topic || {}).map(([topic, bucket]) => ({
+      label: `Topic: ${topic}`,
+      bucket,
+    })),
+  ];
+  return (
+    <>
+      <h3>Assignment coverage and selection bias</h3>
+      <p className="ws-muted">
+        Reconciled against frozen consenting rosters. Binary metrics cover graded first submissions only; missing outcomes
+        limit conclusions about all assigned learners.
+        {comp?.with_valid_grade && comp?.without_valid_grade
+          ? ` Median prior graded attempts at assignment: ${comp.with_valid_grade.median_prior_graded_attempts ?? "—"} with a valid grade (n=${comp.with_valid_grade.count}) vs. ${comp.without_valid_grade.median_prior_graded_attempts ?? "—"} without a valid grade (n=${comp.without_valid_grade.count}).`
+          : ""}
+      </p>
+      <div className="ws-table-wrap">
+        <table className="ws-table">
+          <caption className="sr-only">Assignment coverage counts, proportions and observed pass rates</caption>
+          <thead>
+            <tr>
+              <th scope="col">Cohort</th>
+              <th scope="col">Assigned</th>
+              <th scope="col">Valid grade</th>
+              <th scope="col">No submission</th>
+              <th scope="col">Ungraded</th>
+              <th scope="col">First-try pass rate</th>
+            </tr>
+          </thead>
+          <tbody>
+            <CoverageRows rows={rows} />
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
 }
 
 function Methodology({ report }: { report: OfflineReport | null }) {
   const protocol = report?.protocol || {};
   const entries: { label: string; value: string }[] = [
     { label: "Split", value: String(protocol.split || "Student-disjoint 60/20/20 train, validation and test partitions, split by learner.") },
-    { label: "Preprocessing", value: String(protocol.preprocessing || "Median imputation and scaling fitted on the training partition only.") },
+    { label: "Preprocessing", value: String(protocol.preprocessing || "Median imputation with missingness indicators and scaling fitted on the training partition only.") },
     { label: "Hyperparameter tuning", value: String(protocol.hyperparameter_tuning || "Grouped search inside the training partition only.") },
     { label: "Selection", value: `The winner was chosen on validation ${String(protocol.primary_selection_metric || "average_precision").replace("_", " ")}. ${String(protocol.selection_tie_rule || "")}` },
     { label: "Test evaluation", value: String(protocol.test_partition_scored || "Scored once, after both pipelines were frozen and the winner was fixed.") },
@@ -262,10 +507,15 @@ function OfflineComparison({ report }: { report: OfflineReport | null }) {
       y: row.score!.pr_curve!.precision || [],
     }));
   const validation = report.selection?.validation_average_precision || {};
-  // Intervals and the supplementary report describe the held-out test partition only.
+  // Intervals, paired comparison, calibration, language/history strata and coverage describe the held-out test partition only.
   const testIntervals = partition === "test" ? report.confidence_intervals : undefined;
   const resampling = testIntervals ? Object.values(testIntervals)[0] : undefined;
   const live = partition === "test" ? report.supplementary?.live_eligible : undefined;
+  const historyStrata = partition === "test" ? report.supplementary?.pre_submission_history : undefined;
+  const paired = partition === "test" ? report.paired_average_precision : undefined;
+  const byLanguage = partition === "test" ? report.by_language : undefined;
+  const calibration = partition === "test" ? report.calibration : undefined;
+  const coverage = partition === "test" ? report.assignment_coverage : undefined;
 
   return (
     <>
@@ -344,6 +594,7 @@ function OfflineComparison({ report }: { report: OfflineReport | null }) {
 
       <h3>Model comparison</h3>
       <ComparisonTable caption={`Model metrics on the ${partition} partition`} rows={rows} intervals={testIntervals} />
+      <PairedComparisonNotice paired={paired} />
 
       <h3>Baselines</h3>
       <ComparisonTable caption={`Baseline metrics on the ${partition} partition`} rows={baselineRows} intervals={testIntervals} />
@@ -353,6 +604,24 @@ function OfflineComparison({ report }: { report: OfflineReport | null }) {
           {resampling.skipped_single_class ? `; ${resampling.skipped_single_class} were skipped because they held only one outcome` : ""}.
         </p>
       ) : null}
+
+      <CalibrationSection calibration={calibration} />
+
+      <SubgroupTable
+        heading="Results by programming language"
+        description="Held-out test results reported separately for Python, C++, and Java. Ranking metrics are omitted when a language group lacks both outcomes."
+        caption="Held-out test metrics by programming language"
+        groups={byLanguage}
+        labels={LANGUAGE_LABELS}
+      />
+
+      <SubgroupTable
+        heading="Cold-start and prior-history subgroups"
+        description="Held-out test rows grouped by how many prior graded tasks the learner completed before the target submission. Sparse subgroup estimates are exploratory."
+        caption="Held-out test metrics by pre-submission prior history"
+        groups={historyStrata}
+        labels={HISTORY_STRATUM_LABELS}
+      />
 
       {live ? (
         <>
@@ -365,6 +634,8 @@ function OfflineComparison({ report }: { report: OfflineReport | null }) {
             rows={[...Object.entries(live.models), ...Object.entries(live.baselines)].map(([key, score]) => ({ key, score }))} />
         </>
       ) : null}
+
+      <CoverageSection coverage={coverage} />
 
       <h3>Confusion matrices</h3>
       <div className="ml-chart-grid">

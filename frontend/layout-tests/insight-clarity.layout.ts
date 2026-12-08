@@ -113,3 +113,55 @@ test("activity analysis and gamification cards fit", async ({ page }, info) => {
   await expectContentToFit(page, gamification, [".metric-card-sentence"]);
   await expect(page.getByRole("heading", { name: /^Weekly active shares are/ })).toBeVisible();
 });
+
+test("model evaluation report sections fit without overflow", async ({ page }, info) => {
+  const part = {
+    partition: "test", n_samples: 40, n_students: 10, positive_rate: 0.6, decision_threshold: 0.5,
+    accuracy: 0.72, precision: 0.74, recall: 0.78, f1_score: 0.76, roc_auc: 0.77, average_precision: 0.81, brier_score: 0.19,
+    confusion_matrix: [[10, 6], [5, 19]],
+    roc_curve: { false_positive_rate: [0, 0.3, 1], true_positive_rate: [0, 0.7, 1] },
+    pr_curve: { precision: [1, 0.8, 0.6], recall: [0, 0.7, 1] },
+  };
+  await signIn(page, info, "f0000000-0000-4000-8000-000000000035", "instructor", {
+    "/faculty/ml/evaluation": {
+      course,
+      readiness: { status: "ready", forecasts_available: true, active_model_version: "v3.1.0-layout" },
+      observed: {
+        unit: "learner-challenge predictions", versions: ["v3.1.0-layout"], selected_version: "v3.1.0-layout",
+        active_version: "v3.1.0-layout", total_predictions: 10, awaiting_outcome: 2, labeled_predictions: 8,
+        models: { logreg: { labeled: 8, correct: 6, accuracy_percent: 75 }, random_forest: { labeled: 8, correct: 7, accuracy_percent: 87.5 } },
+      },
+      offline: {
+        status: "available",
+        report: {
+          model_version: "v3.1.0-layout", dataset_source: "approved_deidentified_csv", research_approved: true,
+          generated_at: "2026-12-08T10:00:00Z", n_samples: 200, n_students: 50, outcome_counts: { successful: 120, unsuccessful: 80 },
+          protocol: { decision_threshold: 0.5 },
+          partitions: { train: { n_samples: 120, n_students: 30, positive_rate: 0.6 }, validation: { n_samples: 40, n_students: 10, positive_rate: 0.6 }, test: { n_samples: 40, n_students: 10, positive_rate: 0.6 } },
+          selection: { winner: "random_forest", tie_rule_applied: false, validation_average_precision: { logreg: 0.76, random_forest: 0.81 } },
+          models: { logreg: { test: part }, random_forest: { test: part } },
+          baselines: { majority_class: { test: part } },
+          adequacy: { min_test_learners: 6, min_rows_per_class: 15, recruitment_goal_test_learners: 30, test_learners: 10, test_rows_per_class: { successful: 24, unsuccessful: 16 }, met: true, recruitment_goal_met: false },
+          paired_average_precision: { contrast: "random_forest_minus_logreg", difference: 0.05, interval: { low: -0.01, high: 0.11 }, level: 0.95, resamples_with_both_outcomes: 1000, skipped_single_class: 0, indicative_only: false },
+          by_language: { python: { adequacy: { test_learners: 10, test_rows_per_class: { successful: 24, unsuccessful: 16 } }, first_submission_pass_rate: 0.6, models: { logreg: part, random_forest: part } } },
+          calibration: {
+            calibration_partition: "validation", evaluation_partition: "test", min_validation_outcomes_per_class: 15,
+            models: { logreg: { original: { brier_score: 0.19, bins: [{ range: [0.6, 0.8], count: 10, sparse: false, mean_predicted: 0.7, observed_pass_rate: 0.7 }] }, sigmoid: null } },
+          },
+          assignment_coverage: {
+            overall: { assigned: 20, no_submission: 4, ungraded: 2, graded: 14, proportions: { no_submission: 0.2, ungraded: 0.1, graded: 0.7 }, ungraded_breakdown: { failed: 1, pending: 1 }, first_submission_pass_rate: 0.6, prior_history_comparison: { with_valid_grade: { count: 14, median_prior_graded_attempts: 4 }, without_valid_grade: { count: 6, median_prior_graded_attempts: 1 } } },
+            by_course: {}, by_prior_history_group: {}, by_difficulty: { "2": { assigned: 10, no_submission: 2, ungraded: 1, graded: 7, proportions: { no_submission: 0.2, ungraded: 0.1, graded: 0.7 }, first_submission_pass_rate: 0.6 } },
+            by_topic: { [`nested-loops-${long}`]: { assigned: 10, no_submission: 2, ungraded: 1, graded: 7, proportions: { no_submission: 0.2, ungraded: 0.1, graded: 0.7 }, first_submission_pass_rate: 0.6 } },
+          },
+          supplementary: { pre_submission_history: { no_history: { adequacy: { test_learners: 4, test_rows_per_class: { successful: 2, unsuccessful: 2 } }, first_submission_pass_rate: 0.5, models: { logreg: part, random_forest: part } } } },
+        },
+      },
+      thresholds: { decision: 0.5, support_below: 0.4, likely_at_or_above: 0.6 },
+    },
+  });
+  await page.goto(`/instructor/ml?tab=evaluation&course=${course.id}`);
+  await expect(page.getByRole("heading", { name: "Probability calibration and reliability" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Assignment coverage and selection bias" })).toBeVisible();
+  const reportSection = page.locator("section", { has: page.getByRole("heading", { name: "Approved training report" }) });
+  await expectContentToFit(page, reportSection, ["h2", "h3", "p", ".ws-table-wrap"]);
+});

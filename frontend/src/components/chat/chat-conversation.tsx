@@ -243,7 +243,9 @@ export function ChatConversation({ variant }: { variant: "compact" | "page" }) {
               aria-describedby={pdfNoticeId} onClick={() => pdfInput.current?.click()}>
               {pdfUploading ? "Reading PDF…" : "Upload PDF"}
             </button>
-            <span id={pdfNoticeId} className="sr-only">Choose a PDF with selectable text to start a temporary chat.</span>
+            <p id={pdfNoticeId} className="chat-pdf-notice">
+              Choose a searchable PDF without student numbers, grades, or other sensitive personal information.
+            </p>
             {pdfUploading && <span className="sr-only" role="status">Reading your PDF…</span>}
           </>}
         </div>}
