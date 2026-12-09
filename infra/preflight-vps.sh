@@ -338,6 +338,13 @@ print(
     "Backend DB connection ceiling for one Compose replica: "
     f"{connection_summary}."
 )
+if configured_connections > 15:
+    recommended_pool = max(30, configured_connections + 4)
+    print(
+        f"REMINDER: Supabase Nano/Micro/Small default to Supavisor Pool Size = 15. "
+        f"Before starting on Session Mode (:5432), verify Pool Size is raised to >= {recommended_pool} "
+        f"(e.g., 30-35 out of 60 max DB connections) in Supabase Dashboard -> Database Settings -> Connection Pooling."
+    )
 PY
 
 printf 'VPS Compose configuration is valid. No services were started.\n'

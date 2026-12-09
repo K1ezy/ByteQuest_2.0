@@ -40,12 +40,24 @@ else
   # shellcheck disable=SC1091
   source /etc/os-release
   if [[ "${ID:-}" != "ubuntu" ]]; then
-    fail "Supported hosts are Ubuntu 22.04 or 24.04 (found ${PRETTY_NAME:-unknown})."
-  elif [[ "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" ]]; then
-    fail "Supported hosts are Ubuntu 22.04 or 24.04 (found ${PRETTY_NAME:-unknown})."
-  else
+    fail "Supported host for Judge0 v1.13.1-extra is Ubuntu 22.04 LTS (found ${PRETTY_NAME:-unknown})."
+  elif [[ "${VERSION_ID:-}" == "22.04" ]]; then
     pass "Host is ${PRETTY_NAME}."
+  elif [[ "${VERSION_ID:-}" == "24.04" && "${SKIP_CGROUP_CHECK:-0}" == "1" ]]; then
+    pass "Host is ${PRETTY_NAME} (SKIP_CGROUP_CHECK=1 override active)."
+  else
+    fail "Judge0 v1.13.1-extra requires Ubuntu 22.04 LTS with cgroup v1 (found ${PRETTY_NAME:-unknown}). Set SKIP_CGROUP_CHECK=1 only for a verified cgroup-v2 Judge0 release."
   fi
+fi
+
+if [[ "${SKIP_CGROUP_CHECK:-0}" == "1" ]]; then
+  pass "Skipping Judge0 cgroup v1 kernel flag check (SKIP_CGROUP_CHECK=1)."
+elif [[ ! -r /proc/cmdline ]]; then
+  fail "Cannot read /proc/cmdline to verify systemd.unified_cgroup_hierarchy=0 for Judge0."
+elif grep -qw 'systemd.unified_cgroup_hierarchy=0' /proc/cmdline; then
+  pass "Kernel boot flag systemd.unified_cgroup_hierarchy=0 is active for Judge0."
+else
+  fail "Judge0 v1.13.1-extra requires systemd.unified_cgroup_hierarchy=0 in GRUB_CMDLINE_LINUX (/etc/default/grub), followed by 'sudo update-grub && sudo reboot'. Set SKIP_CGROUP_CHECK=1 only for a verified cgroup-v2 Judge0 release."
 fi
 
 memory_bytes=$(awk '/^MemTotal:/ { printf "%.0f", $2 * 1024; exit }' /proc/meminfo)
