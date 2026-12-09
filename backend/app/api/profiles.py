@@ -18,6 +18,7 @@ from app.services.profile_attention import (
     instructor_course_ids,
     personal_audit,
 )
+from app.services.gamification.badges import student_badge_catalog
 from app.services.gamification.progression import XP_PER_LEVEL, first_try_passes, quest_completion
 from app.services.gamification.sequencer import determine_recommendation
 from app.services.gamification.solve_quality import help_pattern
@@ -339,6 +340,20 @@ class BadgeEntry(BaseModel):
     awarded_at: datetime | None = None
 
 
+class BadgeProgressEntry(BaseModel):
+    code: str
+    name: str
+    description: str | None = None
+    icon_url: str
+    xp_bonus: int
+    category: str = "milestones"
+    tier: str = "bronze"
+    current: int = 0
+    target: int = 1
+    earned: bool = False
+    awarded_at: datetime | None = None
+
+
 class ActivityDay(BaseModel):
     date: date
     attempts: int
@@ -394,6 +409,7 @@ class StudentAnalytics(BaseModel):
     current_streak: int
     longest_streak: int
     activity_days: list[ActivityDay]
+    activity_calendar: list[ActivityDay] = Field(default_factory=list)
     next_action: NextAction
     badge_count: int
     by_type: list[TypeBreakdown]
@@ -403,6 +419,7 @@ class StudentAnalytics(BaseModel):
     recent_attempts: list[RecentAttempt]
     exam_history: list[ExamHistoryEntry]
     badges: list[BadgeEntry]
+    badge_catalog: list[BadgeProgressEntry] = Field(default_factory=list)
     help_pattern: HelpPattern
 
 
@@ -588,6 +605,10 @@ def _student_analytics(db: Session, user: Profile) -> StudentAnalytics:
         ActivityDay(date=day, attempts=activity_counts.get(day, 0))
         for day in (today - timedelta(days=offset) for offset in range(29, -1, -1))
     ]
+    activity_calendar = [
+        ActivityDay(date=day, attempts=activity_counts.get(day, 0))
+        for day in (today - timedelta(days=offset) for offset in range(364, -1, -1))
+    ]
     active_dates = sorted(activity_counts)
     longest_streak = 0
     run = 0
@@ -627,6 +648,7 @@ def _student_analytics(db: Session, user: Profile) -> StudentAnalytics:
         current_streak=current_streak,
         longest_streak=longest_streak,
         activity_days=activity_days,
+        activity_calendar=activity_calendar,
         next_action=NextAction(
             recommended_action=recommendation["recommended_action"],
             rationale=recommendation["rationale"],
@@ -643,6 +665,7 @@ def _student_analytics(db: Session, user: Profile) -> StudentAnalytics:
         recent_attempts=recent_attempts,
         exam_history=[],
         badges=badges,
+        badge_catalog=[BadgeProgressEntry(**entry) for entry in student_badge_catalog(db, user)],
     )
 
 

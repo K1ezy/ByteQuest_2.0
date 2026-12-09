@@ -29,7 +29,7 @@ from app.services.judge0.client import (
 )
 from app.services.attempt_visibility import activity_has_opened, activity_is_closed, student_activity_clause
 from app.services.pass_mark import PRACTICE_PASS_MARK, submission_passes
-from app.services.gamification.badges import award_badges
+from app.services.gamification.badges import award_badges_detailed
 from app.services.gamification.completion_rewards import completed_activity_ids
 from app.services.gamification.codex import recovery_news
 from app.services.gamification.progression import grant_xp
@@ -263,7 +263,7 @@ def run_code_submission(
     )
 
     # Phase 4 awards apply to both quizzes and programming challenges.
-    new_badges, badge_xp = award_badges(db, student)
+    new_badges, badge_xp, badge_details = award_badges_detailed(db, student)
     quality = attempt_quality(db, new_attempt)
     recommendation = determine_next_task_rule_based(
         db, student, activity, new_attempt
@@ -279,6 +279,7 @@ def run_code_submission(
         "level_up": student.current_level > level_before,
         "new_badges_unlocked": new_badges,
         "badge_xp_awarded": badge_xp,
+        "new_badge_details": badge_details,
         "quality": quality,
         "codex_recoveries": recovery_news(db, new_attempt),
         "next_step_recommendation": recommendation,

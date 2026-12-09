@@ -3,8 +3,10 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useShellProfile } from "@/components/app-shell";
+import { BadgeUnlockBanner } from "@/components/badge-unlock-banner";
 import { apiRequest, getErrorMessage } from "@/lib/api";
 import type { Quest, QuizQuestion } from "@/lib/types";
+import type { UnlockedBadgeDetail } from "@/lib/workspace";
 
 // Display mirror of backend QUIZ_MASTERY_SCORE (app/services/gamification/sequencer.py); the server decides pass/fail.
 const QUIZ_PASS_PERCENT = 75;
@@ -21,6 +23,7 @@ interface QuizResult {
   level_up?: boolean;
   new_badges_unlocked?: string[];
   badge_xp_awarded?: number;
+  new_badge_details?: UnlockedBadgeDetail[];
 }
 
 function getActivityHref(quest: Quest): string {
@@ -272,12 +275,11 @@ export default function QuizView({ activityId }: { activityId: string }) {
                 <p className="reward-news is-level" role="status">Level up! You reached Level {result.new_level}.</p>
               ) : null}
 
-              {result.new_badges_unlocked && result.new_badges_unlocked.length > 0 && (
-                <div className="notice" role="status">
-                  <strong>✦ New Badge Unlocked:</strong> {result.new_badges_unlocked.join(", ")}
-                  {result.badge_xp_awarded ? ` (+${result.badge_xp_awarded} bonus XP)` : null}
-                </div>
-              )}
+              <BadgeUnlockBanner
+                names={result.new_badges_unlocked}
+                details={result.new_badge_details}
+                bonusXp={result.badge_xp_awarded}
+              />
 
               <div className="form-actions">
                 <button type="button" className="button button-primary" onClick={handleRetryQuiz}>

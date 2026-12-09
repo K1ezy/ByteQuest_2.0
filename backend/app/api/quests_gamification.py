@@ -28,7 +28,7 @@ from app.models.entities import (
     WorkshopMember,
 )
 from app.services.activity_preview import ActivityPreview, practice_preview
-from app.services.gamification.badges import award_badges
+from app.services.gamification.badges import UnlockedBadgeDetail, award_badges_detailed
 from app.services.gamification.completion_rewards import completed_activity_ids
 from app.services.gamification.codex import CodexResponse, codex_summary
 from app.services.gamification.mastery_map import MasteryMapResponse, first_visible_completions, mastery_map
@@ -130,6 +130,7 @@ class QuizSubmissionResponse(BaseModel):
     level_up: bool = False
     new_badges_unlocked: list[str]
     badge_xp_awarded: int = 0
+    new_badge_details: list[UnlockedBadgeDetail] = Field(default_factory=list)
     next_step_recommendation: NextStepRecommendation
 
 
@@ -486,7 +487,7 @@ def submit_conceptual_quiz(
         is_successful=new_attempt.is_successful,
     )
 
-    new_badges, badge_xp = award_badges(db, student)
+    new_badges, badge_xp, badge_details = award_badges_detailed(db, student)
     recommendation = determine_next_task_rule_based(
         db, student, activity, new_attempt
     )
@@ -506,6 +507,7 @@ def submit_conceptual_quiz(
         level_up=student.current_level > level_before,
         new_badges_unlocked=new_badges,
         badge_xp_awarded=badge_xp,
+        new_badge_details=[UnlockedBadgeDetail(**item) for item in badge_details],
         next_step_recommendation=NextStepRecommendation(**recommendation),
     )
     record_shadow_prediction(

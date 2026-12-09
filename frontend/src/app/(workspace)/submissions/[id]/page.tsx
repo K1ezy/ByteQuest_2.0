@@ -5,8 +5,10 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { apiRequest, getErrorMessage } from "@/lib/api";
 import type { CodexRecovery, Evaluation } from "@/lib/types";
+import { BadgeUnlockBanner } from "@/components/badge-unlock-banner";
 import { MAX_STARS, STAR_MEANING, SolveStars } from "@/components/solve-stars";
 import { SubmissionComparisonPanel } from "@/components/submission-comparison";
+import type { UnlockedBadgeDetail } from "@/lib/workspace";
 
 interface Job {
   id: string;
@@ -22,6 +24,7 @@ interface Job {
     level_up?: boolean;
     new_badges_unlocked?: string[];
     badge_xp_awarded?: number;
+    new_badge_details?: UnlockedBadgeDetail[];
     quality?: { stars: number; max_stars: number; hints_before: number; self_solved: boolean };
     codex_recoveries?: CodexRecovery[];
     evaluation: Evaluation;
@@ -285,12 +288,11 @@ export default function SubmissionStatusPage() {
                   {job.result.level_up && job.result.new_level ? (
                     <p className="reward-news is-level">Level up! You reached Level {job.result.new_level}.</p>
                   ) : null}
-                  {job.result.new_badges_unlocked?.length ? (
-                    <p className="reward-news is-badge">
-                      Badge unlocked: <strong>{job.result.new_badges_unlocked.join(", ")}</strong>
-                      {job.result.badge_xp_awarded ? ` (+${job.result.badge_xp_awarded} bonus XP)` : null}
-                    </p>
-                  ) : null}
+                  <BadgeUnlockBanner
+                    names={job.result.new_badges_unlocked}
+                    details={job.result.new_badge_details}
+                    bonusXp={job.result.badge_xp_awarded}
+                  />
                   {job.result.codex_recoveries?.map(({ category, label }) => (
                     <p key={category} className="reward-news is-codex">
                       Codex: you recovered from a {label} error

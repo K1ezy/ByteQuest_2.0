@@ -186,6 +186,15 @@ export type ReviewResult = {
   level_up: boolean;
   new_badges_unlocked: string[];
   badge_xp_awarded?: number;
+  new_badge_details?: {
+    code: string;
+    name: string;
+    description: string | null;
+    icon_url: string;
+    xp_bonus: number;
+    category: "milestones" | "problem_solving" | "debugging" | "consistency";
+    tier: "bronze" | "silver" | "gold";
+  }[];
   next_due_at: string;
   next_check_days: number;
   stage: number;

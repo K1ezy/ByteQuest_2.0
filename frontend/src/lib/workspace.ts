@@ -1058,6 +1058,33 @@ export interface BadgeEntry {
   awarded_at: string | null;
 }
 
+export type BadgeCategory = "milestones" | "problem_solving" | "debugging" | "consistency";
+export type BadgeTier = "bronze" | "silver" | "gold";
+
+export interface BadgeProgressEntry {
+  code: string;
+  name: string;
+  description: string | null;
+  icon_url: string;
+  xp_bonus: number;
+  category: BadgeCategory;
+  tier: BadgeTier;
+  current: number;
+  target: number;
+  earned: boolean;
+  awarded_at: string | null;
+}
+
+export interface UnlockedBadgeDetail {
+  code: string;
+  name: string;
+  description: string | null;
+  icon_url: string;
+  xp_bonus: number;
+  category: BadgeCategory;
+  tier: BadgeTier;
+}
+
 export interface ActivityDay {
   date: string;
   attempts: number;
@@ -1101,6 +1128,7 @@ export interface StudentAnalytics {
   current_streak: number;
   longest_streak: number;
   activity_days: ActivityDay[];
+  activity_calendar?: ActivityDay[];
   next_action: NextAction;
   badge_count: number;
   by_type: TypeBreakdown[];
@@ -1121,6 +1149,7 @@ export interface StudentAnalytics {
   }[];
   exam_history: ExamHistoryEntry[];
   badges: BadgeEntry[];
+  badge_catalog?: BadgeProgressEntry[];
   help_pattern?: HelpPattern;
 }
 

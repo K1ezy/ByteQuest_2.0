@@ -35,16 +35,38 @@ test("student progress cards, first-try chart and activity legend fit", async ({
     created_at: `2026-11-${String(10 + i).padStart(2, "0")}T08:00:00Z`, score_percentage: [50, 100, 67, 100, 100, 67, 100, 100][i],
     passed: [false, true, false, true, true, true, true, true][i],
   }));
+  const endDate = new Date(Date.UTC(2026, 10, 30));
+  const activityCalendar = Array.from({ length: 365 }, (_, i) => {
+    const dt = new Date(endDate.getTime() - (364 - i) * 86_400_000);
+    return { date: dt.toISOString().slice(0, 10), attempts: i % 5 };
+  });
+  const byTopic = [
+    { language: "python", topic: `Loops ${long}`, attempts: 3, average_score: 90 },
+    { language: "java", topic: "Loops", attempts: 2, average_score: 60 },
+    ...Array.from({ length: 14 }, (_, i) => ({
+      language: i % 2 === 0 ? "python" : "java",
+      topic: `Topic ${i + 1}`,
+      attempts: 2 + (i % 4),
+      average_score: 35 + ((i * 11) % 60),
+    })),
+  ];
   await signIn(page, info, "f0000000-0000-4000-8000-000000000031", "student", {
     "/profile/me/analytics": { student: {
       total_attempts: 14, successful_attempts: 9, pass_rate: 64, average_score: 80, best_score: 100, total_time_seconds: 3600,
       xp_points: 125, current_level: 2, xp_per_level: 250, xp_into_level: 125, xp_to_next_level: 125, level_progress_percent: 50,
       quests_completed: 13, quests_total: 21, first_try_passes: 8, active_days_30: 6, current_streak: 2, longest_streak: 4,
-      activity_days: Array.from({ length: 30 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, "0")}`, attempts: i % 5 })),
+      activity_days: activityCalendar.slice(-30),
+      activity_calendar: activityCalendar,
       next_action: null, badge_count: 0, by_type: [{ activity_type: "quiz", attempts: 4, average_score: 80, pass_rate: 75 }],
-      by_topic: [{ language: "python", topic: `Loops ${long}`, attempts: 3, average_score: 90 },
-        { language: "java", topic: "Loops", attempts: 2, average_score: 60 }],
-      score_trend: [], first_tries: firstTries, recent_attempts: [], exam_history: [], badges: [], help_pattern: null,
+      by_topic: byTopic,
+      score_trend: [], first_tries: firstTries, recent_attempts: [], exam_history: [], badges: [],
+      badge_catalog: [
+        { code: "FIRST_BLOOD", name: "First Steps", description: "Complete your first learning activity.", icon_url: "/badges/first-steps.svg", xp_bonus: 25, category: "milestones", tier: "bronze", current: 1, target: 1, earned: true, awarded_at: "2026-11-28T08:00:00Z" },
+        { code: "CODE_WARRIOR", name: "Code Warrior", description: `Complete 5 learning activities ${long}.`, icon_url: "/badges/code-warrior.svg", xp_bonus: 50, category: "milestones", tier: "silver", current: 4, target: 5, earned: false, awarded_at: null },
+        { code: "BUG_HUNTER", name: "Bug Hunter", description: "Recover from 5 coding errors.", icon_url: "/badges/bug-hunter.svg", xp_bonus: 50, category: "debugging", tier: "silver", current: 2, target: 5, earned: false, awarded_at: null },
+        { code: "STREAK_7", name: "Week-Long Learner", description: "Reach a 7-day learning streak.", icon_url: "/badges/week-long-learner.svg", xp_bonus: 100, category: "consistency", tier: "gold", current: 3, target: 7, earned: false, awarded_at: null },
+      ],
+      help_pattern: null,
     } },
   });
   await page.goto("/profile?tab=activity");
@@ -55,7 +77,28 @@ test("student progress cards, first-try chart and activity legend fit", async ({
   await cards.first().getByRole("button", { name: /What does .* mean\?/ }).click();
   await expectContentToFit(page, cards.first(), [".metric-info-text"]);
   await expectContentToFit(page, page.locator("section", { has: page.locator("#trend-title") }), ["h2", ".insight-legend"]);
-  await expectContentToFit(page, page.locator("section", { has: page.locator(".profile-activity-legend") }), [".profile-activity-legend"]);
+
+  const activitySection = page.locator("section", { has: page.locator(".profile-activity-legend") });
+  await expectContentToFit(page, activitySection, ["h2", ".profile-activity-legend", ".activity-month-grid"]);
+  await activitySection.getByRole("button", { name: "Week" }).click();
+  await expectContentToFit(page, activitySection, [".activity-week-grid", ".profile-activity-legend"]);
+  await activitySection.getByRole("button", { name: "Year" }).click();
+  await expectContentToFit(page, activitySection, [".profile-activity-legend"]);
+  await expect(activitySection.locator(".activity-year-scroll")).toBeVisible();
+
+  const topicSection = page.locator("section", { has: page.locator("#bytopic-title") });
+  await expectContentToFit(page, topicSection, [".profile-topic-controls", ".profile-topic-scroll"]);
+  if (info.project.name === "desktop") {
+    const metrics = await topicSection.locator(".profile-topic-scroll").evaluate((el) => ({
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    }));
+    expect(metrics.clientHeight).toBeLessThanOrEqual(340);
+    expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
+  }
+
+  const badgesSection = page.locator("#badges");
+  await expectContentToFit(page, badgesSection, [".achievements-spotlight", ".achievements-filters", ".achievements-grid"]);
 });
 
 test("instructor performance cards, class trend and outlook legend fit", async ({ page }, info) => {

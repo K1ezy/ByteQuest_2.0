@@ -12,8 +12,9 @@ import { questHref } from "@/components/quest-card";
 import { StatCard } from "@/components/workspace/ui";
 import { metrics } from "@/lib/insight-metrics";
 import type { Profile } from "@/lib/types";
-import { formatDate, formatDateTime, type HelpPattern, type StudentAnalytics } from "@/lib/workspace";
-import { formatManilaDateTime } from "@/lib/activity-date";
+import { formatDateTime, type HelpPattern, type StudentAnalytics } from "@/lib/workspace";
+import { AchievementsShowcase } from "./achievements-showcase";
+import { LearningActivityCalendar } from "./learning-activity-calendar";
 
 const RECENT_LIMIT = 5;
 
@@ -121,8 +122,15 @@ function SolvingHabits({ pattern }: { pattern: HelpPattern }) {
 export function StudentProgress({ a, profile }: { a: StudentAnalytics; profile: Profile }) {
   const typeLabel = (t: string) => (t === "quiz" ? "Quizzes" : t === "challenge" ? "Coding challenges" : t);
   const [topicLanguage, setTopicLanguage] = useState<string | null>(null);
+  const [topicSort, setTopicSort] = useState<"lowest" | "highest">("lowest");
   const topicLanguages = [...new Set(a.by_topic.map(t => t.language))].sort();
   const topics = topicLanguage ? a.by_topic.filter(t => t.language === topicLanguage) : a.by_topic;
+  const sortedTopics = [...topics].sort((left, right) => {
+    const diff = topicSort === "lowest"
+      ? left.average_score - right.average_score
+      : right.average_score - left.average_score;
+    return diff !== 0 ? diff : left.topic.localeCompare(right.topic);
+  });
   const firstTries = a.first_tries ?? [];
   const firstTryTitle = firstTryHeadline(firstTries.map(t => ({ score: t.score_percentage, passed: t.passed })));
   return (
@@ -136,33 +144,12 @@ export function StudentProgress({ a, profile }: { a: StudentAnalytics; profile: 
         <StatCard label={metrics.average_attempt_score.label} value={a.total_attempts ? Math.round(a.average_score) + "%" : "—"} hint={a.total_attempts ? "Best " + Math.round(a.best_score) + "%" : "No attempts yet"} />
         <StatCard label="Practice time" value={duration(a.total_time_seconds)} hint="Time recorded for visible attempts" />
       </div>
-      <section className="ws-panel" aria-labelledby="learning-activity-title">
-        <div className="ws-panel-head">
-          <div>
-            <p className="eyebrow-label">CONSISTENCY</p>
-            <h2 id="learning-activity-title">Learning activity</h2>
-          </div>
-          <p className="profile-activity-summary">
-            <strong>{a.active_days_30}</strong> active days · <strong>{a.current_streak}</strong> day current streak · <strong>{a.longest_streak}</strong> best
-          </p>
-        </div>
-        <ol className="profile-activity-days" aria-label="Attempts during the last 30 days, in Asia Manila time">
-          {a.activity_days.map((day) => (
-            <li key={day.date} className={`level-${Math.min(4, day.attempts)}`}>
-              <time dateTime={day.date} title={`${formatDate(day.date)}: ${day.attempts} attempt${day.attempts === 1 ? "" : "s"}`}>
-                <span aria-hidden="true" />
-                <span className="sr-only">{formatDate(day.date)}: {day.attempts} attempt{day.attempts === 1 ? "" : "s"}</span>
-              </time>
-            </li>
-          ))}
-        </ol>
-        <ul className="profile-activity-legend" aria-label="What the shades mean">
-          {["No attempts", "1 attempt", "2 attempts", "3 attempts", "4 or more"].map((text, level) => (
-            <li key={level} className={`level-${level}`}><span aria-hidden="true" />{text}</li>
-          ))}
-        </ul>
-        <p className="profile-activity-note">Activity is counted by calendar day in Asia/Manila. Breaks are normal—this view celebrates consistency without penalizing time away.</p>
-      </section>
+      <LearningActivityCalendar
+        days={a.activity_calendar}
+        fallbackDays={a.activity_days}
+        currentStreak={a.current_streak}
+        longestStreak={a.longest_streak}
+      />
 
       {a.help_pattern ? <SolvingHabits pattern={a.help_pattern} /> : null}
 
@@ -208,51 +195,33 @@ export function StudentProgress({ a, profile }: { a: StudentAnalytics; profile: 
                 <p className="eyebrow-label">BY TOPIC</p>
                 <h2 id="bytopic-title">Average score by topic</h2>
               </div>
+              <span className="ws-muted">{sortedTopics.length} {sortedTopics.length === 1 ? "topic" : "topics"}</span>
             </div>
-            {topicLanguages.length > 1 ? <div className="quest-filters" role="group" aria-label="Topic language">
-              {[null, ...topicLanguages].map(value => <button type="button" key={value ?? "all"} className="filter-button"
-                aria-pressed={topicLanguage === value} onClick={() => setTopicLanguage(value)}>
-                {value ? workshopLanguages[value as keyof typeof workshopLanguages] : "All languages"}</button>)}
-            </div> : null}
-            <MeterList label="Average score by topic" rows={topics.map(t => ({
-              id: `${t.language}:${t.topic}`, name: `${t.topic} · ${workshopLanguages[t.language]}`, value: t.average_score, total: 100,
-              figure: Math.round(t.average_score) + "%",
-              detail: <>{t.attempts} tries {t.topic !== "General" && <PracticeLink topic={t.topic} language={t.language} />}</>,
-            }))} />
+            <div className="profile-topic-controls">
+              {topicLanguages.length > 1 ? <div className="quest-filters" role="group" aria-label="Topic language">
+                {[null, ...topicLanguages].map(value => <button type="button" key={value ?? "all"} className="filter-button"
+                  aria-pressed={topicLanguage === value} onClick={() => setTopicLanguage(value)}>
+                  {value ? workshopLanguages[value as keyof typeof workshopLanguages] : "All languages"}</button>)}
+              </div> : null}
+              <div className="quest-filters" role="group" aria-label="Sort topics">
+                <button type="button" className="filter-button" aria-pressed={topicSort === "lowest"} onClick={() => setTopicSort("lowest")}>Lowest first</button>
+                <button type="button" className="filter-button" aria-pressed={topicSort === "highest"} onClick={() => setTopicSort("highest")}>Highest first</button>
+              </div>
+            </div>
+            <div className="profile-topic-scroll" tabIndex={0} role="region" aria-label="Average score by topic list">
+              <MeterList label="Average score by topic" rows={sortedTopics.map(t => ({
+                id: `${t.language}:${t.topic}`, name: `${t.topic} · ${workshopLanguages[t.language]}`, value: t.average_score, total: 100,
+                figure: Math.round(t.average_score) + "%",
+                detail: <>{t.attempts} tries {t.topic !== "General" && <PracticeLink topic={t.topic} language={t.language} />}</>,
+              }))} />
+            </div>
           </section>
         </div>
       </div>
 
       {a.recent_attempts ? <RecentAttempts attempts={a.recent_attempts} total={a.total_attempts} /> : null}
 
-      <section className="ws-panel" id="badges" aria-labelledby="badges-title">
-        <div className="ws-panel-head">
-          <div>
-            <p className="eyebrow-label">ACHIEVEMENTS</p>
-            <h2 id="badges-title">Badges</h2>
-            <p className="ws-muted">{a.badge_count} earned</p>
-          </div>
-        </div>
-        {a.badges.length === 0 ? (
-          <p className="ws-muted">No badges earned yet — keep questing to unlock them.</p>
-        ) : (
-          <ul className="profile-badges">
-            {a.badges.map((badge) => (
-              <li key={badge.code}>
-                <span className="profile-badge-icon" aria-hidden="true">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={badge.icon_url} alt="" />
-                </span>
-                <span className="profile-badge-copy">
-                  <strong>{badge.name}</strong>
-                  <span>{badge.description}</span>
-                  <span>+{badge.xp_bonus} XP{badge.awarded_at ? ` · ${formatDateTime(badge.awarded_at)}` : ""}</span>
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      <AchievementsShowcase catalog={a.badge_catalog} earnedFallback={a.badges} />
     </>
   );
 }
