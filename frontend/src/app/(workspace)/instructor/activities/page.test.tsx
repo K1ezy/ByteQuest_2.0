@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import Page from "./page";
 
 vi.mock("next/navigation", () => ({useRouter:()=>({replace:vi.fn()}),useSearchParams:()=>new URLSearchParams("sort=attention")}));
-vi.mock("@/components/workspace/workspace-provider", () => ({useWorkspace:()=>({courseId:"c",courseHref:(path:string)=>path,profile:{enrolled_language:"python"}})}));
+vi.mock("@/components/workspace/workspace-provider", () => ({useWorkspace:()=>({courseId:"c",courseHref:(path:string)=>path,profile:{workshop_languages:["python"]}})}));
 const mock=vi.hoisted(()=>vi.fn());
 vi.mock("@/components/workspace/ui", async orig => ({...await orig<typeof import("@/components/workspace/ui")>(),useApi:mock}));
 afterEach(cleanup);
@@ -15,8 +15,7 @@ it("sorts published activity health by stuck learners then pass rate and links t
   }))}});
   render(<Page/>);
   const rows=within(screen.getByRole("list",{name:"Activities"})).getAllByRole("listitem");
-  expect(rows.map(r=>r.querySelector(".ic-row-title")?.textContent)).toEqual(["B","A","Z"]);
+  expect(rows.map(r=>within(r).getByRole("heading").textContent)).toEqual(["B","A","Z"]);
   expect(rows[0].textContent).toContain("2 of 7 passed · 3 stuck · 2 not started");
   expect(within(rows[0]).getByRole("link",{name:"3 stuck"}).getAttribute("href")).toBe("/instructor/performance?activity=B&stuck=1");
-  expect(within(rows[0]).getByText("Needs attention")).toBeTruthy();
 });

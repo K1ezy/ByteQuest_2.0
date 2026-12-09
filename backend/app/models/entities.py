@@ -23,7 +23,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import object_session, relationship
 from pgvector.sqlalchemy import Vector
 
 from app.core.database import Base
@@ -111,14 +111,13 @@ class Profile(Base):
     block_section = Column(String(1), nullable=True)
     semester = Column(Integer, nullable=False, default=1)
     enrolled_language = Column(
-        Enum(ProgrammingLang, name="programminglang"),
-        nullable=False,
+        Enum(ProgrammingLang, name="programminglang").evaluates_none(),
+        nullable=True,
         default=ProgrammingLang.cpp,
     )
     xp_points = Column(Integer, nullable=False, default=0)
     current_level = Column(Integer, nullable=False, default=1)
-    # NULL until the student saves their track. enrolled_language cannot answer this:
-    # the signup trigger always writes a default, so it looks chosen from the start.
+    # Records an optional track change. New students can use the default immediately.
     track_selected_at = Column(DateTime(timezone=True), nullable=True)
     account_status = Column(String(20), nullable=False, default="active", server_default=text("'active'"))
     deactivated_at = Column(DateTime(timezone=True), nullable=True)
@@ -132,16 +131,21 @@ class Profile(Base):
     attempts = relationship("ActivityAttempt", back_populates="student", cascade="all, delete-orphan")
 
     @property
-    def needs_track_setup(self) -> bool:
-        """The server owns this rule so every entry point routes the same way."""
-        return self.role == UserRole.student and self.track_selected_at is None
-
-    @property
     def handle_chosen(self) -> bool:
         """False while the account still has its generated starter handle."""
         from app.services.usernames import is_starter_username  # lazy: avoids the services↔models cycle
 
         return bool(self.username) and not (self.id is not None and is_starter_username(self.id, self.username))
+
+    @property
+    def workshop_languages(self) -> list["ProgrammingLang"]:
+        """The Workshop languages of the active Workshops this account belongs to (ADR 0001)."""
+        from app.services.workspace_queries import workshop_languages_by_profile  # lazy: avoids the services↔models cycle
+
+        session = object_session(self)
+        if session is None or self.id is None:
+            return []
+        return workshop_languages_by_profile(session, [self.id])[self.id]
 
 
 # ============================================================================
@@ -180,6 +184,7 @@ class InstructionalDocument(Base):
     processing_status = Column(String(20), default="processing", nullable=False)
     total_chunks = Column(Integer, default=0, nullable=False)
     course_id = Column(UUID(as_uuid=True), ForeignKey("courses.id", ondelete="SET NULL"), nullable=True)
+    workshop_id = Column(UUID(as_uuid=True), ForeignKey("workshops.id", ondelete="RESTRICT"), nullable=True)
     processing_error = Column(Text, nullable=True)
     uploaded_original_name = Column(String(255), nullable=True)
     indexed_at = Column(DateTime(timezone=True), nullable=True)
@@ -238,6 +243,7 @@ class LearningActivity(Base):
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    destination_workshop_id = Column(UUID(as_uuid=True), ForeignKey("workshops.id", ondelete="RESTRICT"), nullable=True)
     source_document_id = Column(UUID(as_uuid=True), ForeignKey("instructional_documents.id", ondelete="SET NULL"), nullable=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=True)
     activity_type = Column(Enum(ActivityKind, name="activitykind"), nullable=False)
@@ -290,6 +296,7 @@ class Workshop(Base):
     year_level = Column(Integer, CheckConstraint("year_level between 1 and 4"), nullable=True)
     subject = Column(String(80), nullable=True)
     room = Column(String(40), nullable=True)
+    cover_image = Column(String(160), nullable=True)
     join_code = Column(String(8), unique=True, nullable=False, index=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
@@ -538,6 +545,9 @@ class ResearchConsent(Base):
 
 class Exam(Base):
     __tablename__ = "exams"
+    __table_args__ = (
+        CheckConstraint("pass_mark_percent between 1 and 100", name="exams_pass_mark_percent_range"),
+    )
 
     restricted_course_id = Column(UUID(as_uuid=True), ForeignKey("courses.id"), nullable=True)
 
@@ -547,6 +557,7 @@ class Exam(Base):
     opens_at = Column(DateTime(timezone=True), nullable=False)
     closes_at = Column(DateTime(timezone=True), nullable=False)
     duration_minutes = Column(Integer, nullable=False)
+    pass_mark_percent = Column(Integer, nullable=True)
     published_at = Column(DateTime(timezone=True), nullable=True)
     results_released_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
@@ -679,6 +690,7 @@ class MLPrediction(Base):
     rf_prob = Column(Float, nullable=False)
     rf_pred = Column(Boolean, nullable=False)
     actual_outcome = Column(Boolean, nullable=True)
+    assigned_at = Column(DateTime(timezone=True), nullable=True)
     active_sequencer_mode = Column(String(50), nullable=True)
     recommended_action = Column(String(50), nullable=True)
     model_version = Column(String(50), default="v1.0.0", nullable=False)

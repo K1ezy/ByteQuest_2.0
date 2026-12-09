@@ -7,7 +7,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -24,7 +24,10 @@ from app.models.entities import (
     StudentBadge,
     TestCase,
     UserRole,
+    Workshop,
+    WorkshopMember,
 )
+from app.services.activity_preview import ActivityPreview, practice_preview
 from app.services.gamification.badges import award_badges
 from app.services.gamification.completion_rewards import completed_activity_ids
 from app.services.gamification.codex import CodexResponse, codex_summary
@@ -42,13 +45,13 @@ from app.services.gamification.quiz_content import (
 )
 from app.services.gamification.sequencer import (
     QUIZ_MASTERY_SCORE,
-    determine_track_recommendation,
+    determine_recommendation,
     determine_next_task_rule_based,
 )
 from app.services.attempt_visibility import (
     activity_is_closed,
     learner_visible_attempt_clause,
-    published_track_clause,
+    published_student_clause,
 )
 from app.services.ml_predictor.audit import record_prediction_outcome
 from app.services.ml_predictor.shadow import record_shadow_prediction
@@ -90,10 +93,14 @@ class QuestCard(BaseModel):
     position: int = 0
     added_at: datetime
     added_at_estimated: bool
+    closes_at: Optional[datetime] = None
     xp_reward: int
     problem_statement: Optional[str] = None
     starter_code: Optional[str] = None
     is_completed: bool
+    # The one recommended "Next up" activity; the Dashboard recommends the same one.
+    next_up: bool = False
+    completed_at: datetime | None = None
     # Best solve-quality stars (1-3) on a solved code challenge; None otherwise.
     stars: Optional[int] = None
     is_closed: bool = False
@@ -140,14 +147,23 @@ class LeaderboardEntry(BaseModel):
 class LeaderboardStanding(BaseModel):
     """The caller's own position, present even when outside the top entries."""
 
-    rank: Optional[int]  # None until the caller has earned XP on this track
+    rank: Optional[int]  # None until the caller has earned XP
     handle: Optional[str]
     xp_points: int
     current_level: int
 
 
+class LeaderboardWorkshop(BaseModel):
+    id: uuid.UUID
+    name: str
+    language: ProgrammingLang
+
+
 class LeaderboardResponse(BaseModel):
-    track: ProgrammingLang
+    """One Workshop's Class leaderboard (ADR 0001), plus the caller's Workshops to switch between."""
+
+    workshop: Optional[LeaderboardWorkshop]  # None when the caller has no active Workshop
+    workshops: list[LeaderboardWorkshop]
     entries: list[LeaderboardEntry]
     you: Optional[LeaderboardStanding]  # None for staff, who are never ranked
     total_ranked: int
@@ -237,6 +253,21 @@ def get_mastery_map(
     return mastery_map(db, current_user)
 
 
+@router.get("/{activity_id}/performance-preview", response_model=ActivityPreview)
+def quest_performance_preview(
+    activity_id: uuid.UUID, current_user: Profile = Depends(get_current_user), db: Session = Depends(get_db),
+) -> ActivityPreview:
+    _ensure_student(current_user)
+    activity = db.query(LearningActivity).filter(
+        LearningActivity.id == activity_id, published_student_clause(current_user),
+        LearningActivity.activity_type.in_((ActivityKind.challenge, ActivityKind.quiz)),
+        LearningActivity.exam_only.is_(False),
+    ).first()
+    if activity is None:
+        raise HTTPException(404, "Quest not found.")
+    return practice_preview(db, current_user, activity)
+
+
 @router.get("", response_model=list[QuestCard])
 def list_published_quests(
     current_user: Profile = Depends(get_current_user),
@@ -246,7 +277,7 @@ def list_published_quests(
     """List visible quests with detail for every quest or just the requested one."""
     now = datetime.now(timezone.utc)
     visibility = (
-        published_track_clause(current_user, now) if current_user.role == UserRole.student
+        published_student_clause(current_user, now) if current_user.role == UserRole.student
         else LearningActivity.review_status == ReviewState.published
     )
     query = db.query(LearningActivity).filter(visibility)
@@ -261,14 +292,17 @@ def list_published_quests(
     )
     activity_ids = [activity.id for activity in activities]
     if activity_ids and current_user.role == UserRole.student:
-        completed_activity_ids = first_visible_completions(db, current_user.id, activity_ids)
+        completions = first_visible_completions(db, current_user.id, activity_ids)
         challenge_stars = best_challenge_stars(db, current_user.id, [
             activity.id for activity in activities if activity.activity_type == ActivityKind.challenge
         ])
     else:
-        completed_activity_ids = set()
+        completions = {}
         challenge_stars = {}
 
+    # A single-card detail request needs no recommendation.
+    next_up_id = (determine_recommendation(db, current_user)["target_activity_id"]
+                  if current_user.role == UserRole.student and details_for is None else None)
     detail_challenge_ids = [
         activity.id for activity in activities
         if activity.activity_type == ActivityKind.challenge and (details_for is None or activity.id == details_for)
@@ -316,10 +350,13 @@ def list_published_quests(
                 sequence_order=activity.sequence_order,
                 added_at=added_at,
                 added_at_estimated=published_at is None,
+                closes_at=as_aware(activity.closes_at),
                 xp_reward=activity.xp_reward,
                 problem_statement=activity.problem_statement if include_detail else None,
                 starter_code=activity.starter_code if include_detail else None,
-                is_completed=activity.id in completed_activity_ids,
+                is_completed=activity.id in completions,
+                next_up=activity.id == next_up_id,
+                completed_at=as_aware(completions.get(activity.id)),
                 stars=challenge_stars.get(activity.id),
                 is_closed=activity_is_closed(activity, now),
                 pass_mark_percent=(activity.pass_mark_percent or 100) if activity.activity_type == ActivityKind.challenge else None,
@@ -347,7 +384,7 @@ def submit_conceptual_quiz(
         .filter(
             LearningActivity.id == payload.activity_id,
             LearningActivity.activity_type == ActivityKind.quiz,
-            published_track_clause(current_user, accepted_at),
+            published_student_clause(current_user, accepted_at),
         )
         .first()
     )
@@ -487,18 +524,30 @@ LEADERBOARD_SIZE = 10
 
 @router.get("/leaderboard", response_model=LeaderboardResponse)
 def get_gamification_leaderboard(
+    workshop_id: uuid.UUID | None = None,
     current_user: Profile = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> LeaderboardResponse:
-    """Rank active students on the caller's track who have earned XP.
+    """Rank one Workshop's active students who have earned XP: its Class leaderboard.
 
-    Ties share a rank (1, 2, 2, 4). The caller's own standing is always returned,
-    so a learner outside the top entries still sees where they are.
+    Students see the Workshops they belong to; staff see the Workshops they own. Without
+    a workshop_id the first of those (by name) is shown. Ties share a rank (1, 2, 2, 4),
+    and the caller's own standing is always returned.
     """
-    track = current_user.enrolled_language
+    member_of = db.query(WorkshopMember.workshop_id).filter(WorkshopMember.profile_id == current_user.id)
+    own = (db.query(Workshop).filter(Workshop.archived_at.is_(None),
+                                     or_(Workshop.id.in_(member_of), Workshop.created_by == current_user.id))
+           .order_by(Workshop.name.asc(), Workshop.id.asc()).all())
+    workshops = [LeaderboardWorkshop(id=w.id, name=w.name, language=w.language) for w in own]
+    if workshop_id is not None and workshop_id not in {w.id for w in own}:
+        raise HTTPException(404, "Workshop not found.")
+    selected = next((w for w in workshops if w.id == workshop_id), workshops[0] if workshops else None)
+    if selected is None:
+        return LeaderboardResponse(workshop=None, workshops=[], entries=[], you=None, total_ranked=0)
+    classmates = db.query(WorkshopMember.profile_id).filter(WorkshopMember.workshop_id == selected.id)
     ranked = (
         Profile.role == UserRole.student,
-        Profile.enrolled_language == track,
+        Profile.id.in_(classmates),
         Profile.account_status == "active",
         Profile.xp_points > 0,
     )
@@ -516,7 +565,7 @@ def get_gamification_leaderboard(
         return profile.username if profile.handle_chosen else None
 
     you = None
-    if current_user.role == UserRole.student:
+    if current_user.role == UserRole.student:  # staff are never ranked
         own_rank = None
         if current_user.xp_points > 0 and current_user.account_status == "active":
             own_rank = next((int(r) for student, r in top if student.id == current_user.id), None)
@@ -532,7 +581,8 @@ def get_gamification_leaderboard(
         )
 
     return LeaderboardResponse(
-        track=track,
+        workshop=selected,
+        workshops=workshops,
         entries=[
             LeaderboardEntry(
                 rank=int(r),
@@ -609,6 +659,6 @@ def get_student_progress(
     ]
 
     recommendation = NextStepRecommendation(
-        **determine_track_recommendation(db, current_user)
+        **determine_recommendation(db, current_user)
     )
     return StudentProgress(total_attempts=total_attempts, attempts=attempts, badges=badges, next_recommendation=recommendation)

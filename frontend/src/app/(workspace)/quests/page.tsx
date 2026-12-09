@@ -1,27 +1,88 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, Suspense, type CSSProperties } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { apiRequest, getErrorMessage } from "@/lib/api";
 import { useShellProfile } from "@/components/app-shell";
 import { ActivityDateFilter } from "@/components/activity-date-filter";
 import { activityDateMatches } from "@/lib/activity-date";
-import { QuestCard, questHref } from "@/components/quest-card";
-import { MasteryMap } from "@/components/mastery-map";
-import type { Quest } from "@/lib/types";
+import { QuestCard, questHref, questNumber, type QuestWorkshopSource } from "@/components/quest-card";
+import { ActivityPerformancePreview } from "@/components/activity-performance-preview";
+import { workshopLanguages } from "@/components/workshops/workshop-ui";
+import type { ProgrammingLanguage, Quest, Workshop } from "@/lib/types";
 
 type QuestStatusFilter = "all" | "next" | "completed";
 
+const categories = [
+  ["", "All quests", undefined],
+  ["code-challenge", "Code challenges", "Show activities where you write and test code."],
+  ["lessons-review", "Concept check quiz", "Show short quizzes on programming concepts."],
+] as const;
+
+type PracticeCategory = (typeof categories)[number][0];
+
 function QuestsPageContent() {
+  const searchParams = useSearchParams();
+  const { role, workshop_languages: studentLanguages } = useShellProfile();
+  const isStudent = role === "student";
+  const requestedCategory = searchParams.get("category");
+  const category = categories.find(([value]) => value === requestedCategory)?.[0] ?? "";
+  // Workshops decide what a student sees (ADR 0001); the language filter only narrows that list.
+  const requestedLanguage = searchParams.get("language");
+  const language = studentLanguages.find((value) => value === requestedLanguage) ?? null;
+
+  function selectFilter(key: "language" | "category", value: string) {
+    const query = new URLSearchParams(searchParams);
+    if (value) query.set(key, value);
+    else query.delete(key);
+    window.history.pushState(null, "", query.size ? "/quests?" + query : "/quests");
+  }
+
+  return (
+    <div className="bq-quest-page bq-quest-map">
+      <div className="quests-workspace-expanded" id="quest-panel">
+        <div className="qm-panel-heading">
+          <div>
+            <h1>Quest Map</h1>
+            <p>{isStudent ? "Find coding challenges and concept checks shared in your Workshops." : "Find coding challenges and practice quizzes."}</p>
+          </div>
+        </div>
+        <div className="quest-map-toolbar">
+          {isStudent && studentLanguages.length > 1 && <div className="quest-filters" role="group" aria-label="Language">
+            {[null, ...studentLanguages].map((value) => (
+              <button type="button" key={value ?? "all"} className="filter-button" aria-pressed={language === value}
+                onClick={() => { if (language !== value) selectFilter("language", value ?? ""); }}>
+                {value ? workshopLanguages[value] : "All languages"}
+              </button>
+            ))}
+          </div>}
+          <div className="quest-filters" role="group" aria-label="Activity type">
+            {categories.map(([value, label, description]) => (
+              <button type="button" key={value} className="filter-button" data-tooltip={description}
+                aria-pressed={category === value} onClick={() => { if (category !== value) selectFilter("category", value); }}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <PracticeQuestList category={category} language={language} />
+      </div>
+    </div>
+  );
+}
+
+function PracticeQuestList({ category, language }: { category: PracticeCategory; language: ProgrammingLanguage | null }) {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const profile = useShellProfile();
-  const categoryParam = searchParams.get("category");
-  const category = categoryParam === "code-challenge" || categoryParam === "lessons-review" ? categoryParam : "";
-  const isStudent = profile?.role === "student";
-  const showMastery = isStudent && searchParams.get("view") === "map";
+  // A student with no Workshop has nothing to list yet (ADR 0001).
+  const needsWorkshop = profile.role === "student" && !profile.workshop_languages.length;
+  const isStudent = profile.role === "student";
   const [quests, setQuests] = useState<Quest[]>([]);
+  const [workshops, setWorkshops] = useState<Workshop[] | null>(null);
+  const [workshopError, setWorkshopError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [isError, setIsError] = useState(false);
@@ -36,46 +97,65 @@ function QuestsPageContent() {
   }
   const [dateRange, setDateRange] = useState({ from: "", to: "" });
   const searchInput = useRef<HTMLInputElement>(null);
-  const focusSearch = useRef(false);
-
-  useEffect(() => {
-    if (!showMastery && focusSearch.current) {
-      if (searchInput.current) {
-        searchInput.current.focus();
-        focusSearch.current = false;
-      }
-    }
-  }, [showMastery, loading]);
+  const request = useRef<AbortController>(null);
 
   const loadData = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     setLoading(true);
     setIsError(false);
     setMessage("");
+    if (isStudent) {
+      setWorkshops(null);
+      setWorkshopError(null);
+      void apiRequest<Workshop[]>("/workshops", { signal }).then(
+        (activeWorkshops) => { if (!signal.aborted) setWorkshops(activeWorkshops); },
+        (error) => { if (!signal.aborted) setWorkshopError(getErrorMessage(error)); },
+      );
+    }
     try {
-      setQuests(await apiRequest<Quest[]>("/quests"));
+      const activities = await apiRequest<Quest[]>("/quests", { signal });
+      if (!signal.aborted) setQuests(activities);
     } catch (error) {
+      if (signal.aborted) return;
       setIsError(true);
       setMessage(getErrorMessage(error));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [isStudent]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void loadData();
-  }, [loadData]);
+    if (!needsWorkshop) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      void loadData();
+    }
+    return () => request.current?.abort();
+  }, [needsWorkshop, loadData]);
 
-  const completedCount = quests.filter((quest) => quest.is_completed).length;
-  const nextQuest = quests.find((quest) => !quest.is_completed);
-  const progressPercent = quests.length
-    ? Math.round((completedCount / quests.length) * 100)
-    : 0;
+  const workshopsByQuest = useMemo(() => {
+    const sources = new Map<string, QuestWorkshopSource[]>();
+    for (const workshop of workshops ?? []) {
+      if (workshop.archived) continue;
+      for (const activity of workshop.activities) {
+        const activityWorkshops = sources.get(activity.activity_id) ?? [];
+        activityWorkshops.push({ id: workshop.id, name: workshop.name, sharedAt: activity.added_at });
+        sources.set(activity.activity_id, activityWorkshops);
+      }
+    }
+    return sources;
+  }, [workshops]);
+  const scopedQuests = useMemo(() => language ? quests.filter((quest) => quest.language === language) : quests,
+    [language, quests]);
+  const nextQuest = scopedQuests.find((quest) => quest.next_up);
   // Interactive selection state (Von Restorff + Direct Manipulation)
   const [selectedQuestId, setSelectedQuestId] = useState<string | null>(null);
 
   // Click outside the quest controls to clear the card selection.
   useEffect(() => {
+    if (isStudent) return;
     function handleBackgroundClick(e: MouseEvent) {
       const target = e.target as HTMLElement | null;
       if (!target) return;
@@ -86,12 +166,14 @@ function QuestsPageContent() {
     }
     window.addEventListener("click", handleBackgroundClick);
     return () => window.removeEventListener("click", handleBackgroundClick);
-  }, []);
+  }, [isStudent]);
 
   // Filter quests by category (URL parameter), status filter, and search query
   const filteredQuests = useMemo(() => {
     const normalizedSearch = search.trim().toLocaleLowerCase();
-    return quests.filter((quest) => {
+    // "4" or "#4" finds quest #4 exactly, rather than every title that contains a 4.
+    const searchedNumber = /^#?\d+$/.test(normalizedSearch) ? Number(normalizedSearch.replace("#", "")) : null;
+    return scopedQuests.filter((quest) => {
       // Status filter
       const matchesStatus =
         questFilter === "all" ||
@@ -101,23 +183,25 @@ function QuestsPageContent() {
       // Search filter
       const matchesSearch = selectedConcept !== null
         ? quest.topic_concept === selectedConcept
-        : !normalizedSearch || `${quest.title ?? ""} ${quest.topic_concept} ${quest.activity_type}`
+        : searchedNumber !== null ? questNumber(quest) === searchedNumber
+        : !normalizedSearch || `${quest.title ?? ""} ${quest.topic_concept} ${quest.activity_type} ${workshopsByQuest.get(quest.id)?.map(({ name }) => name).join(" ") ?? ""}`
           .toLocaleLowerCase()
           .includes(normalizedSearch);
 
       return matchesStatus && matchesSearch && activityDateMatches(quest.added_at, dateRange.from, dateRange.to);
     });
-  }, [quests, questFilter, search, selectedConcept, dateRange]);
+  }, [scopedQuests, questFilter, search, selectedConcept, dateRange, workshopsByQuest]);
 
   const visibleQuests = filteredQuests.filter((quest) => category === "code-challenge"
     ? quest.activity_type === "challenge" : category === "lessons-review"
       ? quest.activity_type === "quiz" : true);
-  const hasFilters = Boolean(category || selectedConcept || search.trim() || questFilter !== "all" || dateRange.from || dateRange.to);
+  const hasFilters = Boolean(category || language || selectedConcept || search.trim() || questFilter !== "all" || dateRange.from || dateRange.to);
+  if (selectedQuestId && !visibleQuests.some((quest) => quest.id === selectedQuestId)) setSelectedQuestId(null);
 
   // Keyboard navigation & activation (Enter launches selected card; arrows navigate grid)
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (showMastery || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -174,14 +258,7 @@ function QuestsPageContent() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedQuestId, visibleQuests, router, isStudent, showMastery]);
-
-  function handleCategorySelect(category: string) {
-    const query = new URLSearchParams(searchParams);
-    if (category) query.set("category", category);
-    else query.delete("category");
-    router.push(query.size ? pathname + "?" + query : pathname, { scroll: false });
-  }
+  }, [selectedQuestId, visibleQuests, router, isStudent]);
 
   function clearFilters() {
     setQuestFilter("all");
@@ -189,161 +266,118 @@ function QuestsPageContent() {
     setDateRange({ from: "", to: "" });
     const query = new URLSearchParams(searchParams);
     query.delete("category");
-    query.delete("concept");
+    clearConcept(query);
     router.push(query.size ? pathname + "?" + query : pathname, { scroll: false });
   }
 
-  function changeView(view: "list" | "map", concept?: string) {
-    const query = new URLSearchParams(searchParams);
-    if (view === "map") query.set("view", "map");
-    else query.delete("view");
-    if (concept !== undefined) {
-      query.set("concept", concept);
-      setSearch(concept);
-      setQuestFilter("all");
-      setDateRange({ from: "", to: "" });
-      query.delete("category");
-      focusSearch.current = true;
-    }
-    router.push(query.size ? pathname + "?" + query : pathname, { scroll: false });
+  function clearConcept(query: URLSearchParams) {
+    query.delete("concept");
+  }
+
+  if (needsWorkshop) {
+    return <section className="empty-state quest-filter-empty">
+      <h2>Join a workshop to see its activities</h2>
+      <p>Enter the join code your instructor gave you. Its coding challenges and quizzes appear here, in any language.</p>
+      <Link className="button button-primary" href="/workshops">Go to Workshops</Link>
+    </section>;
+  }
+  if (isError || (isStudent && workshopError !== null)) {
+    return <section className="panel">
+      <p role="alert">{isError ? message : workshopError}</p>
+      <button type="button" className="button button-outline" onClick={() => void loadData()}>Retry</button>
+    </section>;
+  }
+  if (loading || (isStudent && workshops === null)) {
+    return <section className="panel" role="status">Loading quest map…</section>;
+  }
+  if (isStudent && !quests.length) {
+    return <section className="empty-state quest-filter-empty">
+      <h2>No Workshop activities yet</h2>
+      <p>When your instructor shares an activity in a Workshop you’ve joined, it appears here once it opens.</p>
+      <Link className="button button-primary" href="/workshops">Go to Workshops</Link>
+    </section>;
+  }
+  if (!quests.length) {
+    return <section className="empty-state quest-filter-empty">
+      <h2>No published activities yet</h2>
+      <p>Check again after your instructor publishes an activity.</p>
+    </section>;
   }
 
   return (
-    <div className="bq-quest-page bq-quest-map">
-      {!showMastery && loading ? <section className="panel" role="status">Loading quest map…</section>
-      : !showMastery && isError ? <section className="panel"><p role="alert">{message}</p><button type="button" className="button button-outline" onClick={() => void loadData()}>Retry</button></section>
-      : (
-        <div className="quests-workspace-expanded" id="quest-panel">
-          <div className="qm-panel-heading">
-            <div>
-              <h1>Quest Map</h1>
-              <p>Explore the published activities in your track.</p>
-            </div>
+    <>
+      <div className="quest-toolbar quest-map-toolbar">
+        <div className="quest-browse-controls">
+          <div className="quest-refine-controls">
+            <label className="quest-search">
+              <span className="sr-only">Search quests</span>
+              <input
+                ref={searchInput}
+                value={search}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  if (selectedConcept) {
+                    const query = new URLSearchParams(searchParams);
+                    clearConcept(query);
+                    router.replace(query.size ? pathname + "?" + query : pathname, { scroll: false });
+                  }
+                }}
+                placeholder="Search quests"
+                type="search"
+              />
+            </label>
+            {isStudent && <select className="quest-status-select" aria-label="Completion status"
+              value={questFilter} onChange={(event) => setQuestFilter(event.target.value as QuestStatusFilter)}>
+              <option value="all">All statuses</option>
+              <option value="next">To do</option>
+              <option value="completed">Completed</option>
+            </select>}
           </div>
-          {isStudent ? (
-            <div className="profile-tabs mastery-view-toggle" role="group" aria-label="Quest view">
-              <button type="button" aria-pressed={!showMastery} onClick={() => changeView("list")}>List</button>
-              <button type="button" aria-pressed={showMastery} onClick={() => changeView("map")}>Mastery map</button>
-            </div>
-          ) : null}
-          {showMastery ? <MasteryMap onSelect={(concept) => changeView("list", concept)} /> : null}
-          {!showMastery && (quests.length === 0 ? (
-            <section className="empty-state quest-filter-empty">
-              <h2>No published activities yet</h2>
-              <p>Check again after your instructor publishes an activity for your track.</p>
-            </section>
-          ) : (
-            <>
-              <div className="quest-toolbar quest-map-toolbar">
-                <div className="quest-browse-controls">
-                  <div className="quest-filters" role="group" aria-label="Activity type">
-                    {([["", "All quests"],
-                      ["code-challenge", "Code challenges", "Show activities where you write and test code."],
-                      ["lessons-review", "Concept checks", "Show short quizzes on programming concepts."]] as const).map(([value, label, description]) => (
-                      <button type="button" key={value} className="filter-button"
-                        data-tooltip={description}
-                        aria-pressed={category === value} onClick={() => { if (category !== value) handleCategorySelect(value); }}>{label}</button>
-                    ))}
-                  </div>
-                  <div className="quest-refine-controls">
-                    <label className="quest-search">
-                      <span className="sr-only">Search quests</span>
-                      <input
-                        ref={searchInput}
-                        value={search}
-                        onChange={(event) => {
-                          setSearch(event.target.value);
-                          if (selectedConcept) {
-                            const query = new URLSearchParams(searchParams);
-                            query.delete("concept");
-                            router.replace(query.size ? pathname + "?" + query : pathname, { scroll: false });
-                          }
-                        }}
-                        placeholder="Search quests"
-                        type="search"
-                      />
-                    </label>
-                    {isStudent && <select className="quest-status-select" aria-label="Completion status"
-                      value={questFilter} onChange={(event) => setQuestFilter(event.target.value as QuestStatusFilter)}>
-                      <option value="all">All statuses</option>
-                      <option value="next">To do</option>
-                      <option value="completed">Completed</option>
-                    </select>}
-                  </div>
-                  <ActivityDateFilter from={dateRange.from} to={dateRange.to}
-                    onChange={(from, to) => setDateRange({ from, to })} />
-                </div>
-                <div className="quest-results-summary">
-                  <p className="quest-result-count" role="status">
-                    {visibleQuests.length} {visibleQuests.length === 1 ? "quest" : "quests"} found
-                  </p>
-                  {hasFilters && visibleQuests.length > 0 && <button type="button" className="text-button" onClick={clearFilters}>Clear filters</button>}
-                </div>
-              </div>
+          <ActivityDateFilter from={dateRange.from} to={dateRange.to}
+            onChange={(from, to) => setDateRange({ from, to })} />
+        </div>
+        <div className="quest-results-summary">
+          <p className="quest-result-count" role="status">
+            {visibleQuests.length} {visibleQuests.length === 1 ? "quest" : "quests"} found
+          </p>
+          {hasFilters && visibleQuests.length > 0 && <button type="button" className="text-button" onClick={clearFilters}>Clear filters</button>}
+        </div>
+      </div>
 
-              {/* Track Progress Banner */}
-              {isStudent && <section className="panel quest-progress" aria-label="Quest progress">
-                <div className="quest-progress-heading">
-                  <div>
-                    <p className="eyebrow-label">TRACK PROGRESS</p>
-                    <h2>
-                      {completedCount} of {quests.length} quests complete
-                    </h2>
-                  </div>
-                  <span className="quest-progress-percent">{progressPercent}%</span>
-                </div>
-                <div
-                  className="progress-track"
-                  role="progressbar"
-                  aria-label="Quest completion"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={progressPercent}
-                >
-                  <span style={{ "--value": `${progressPercent}%` } as CSSProperties} />
-                </div>
-                <p className="quest-progress-next">
-                  {nextQuest ? (
-                    <>
-                      Up next: <strong>{nextQuest.title || nextQuest.topic_concept}</strong>
-                    </>
-                  ) : (
-                    "You’ve completed every quest in this track."
-                  )}
-                </p>
-              </section>}
-
-              {/* Quest Card Grid: Decluttered, balanced 2-column layout */}
-              {visibleQuests.length === 0 ? (
-                <div className="empty-state quest-filter-empty">
-                  <h2>No quests match that view</h2>
-                  <p>Try another filter or a different search term.</p>
-                  <button
-                    className="button button-outline"
-                    type="button"
-                    onClick={clearFilters}
-                  >
-                    Show all quests
-                  </button>
-                </div>
-              ) : (
-                <div className="quest-grid-expanded">
-                  {visibleQuests.map((quest) => <QuestCard
-                    key={quest.id}
-                    quest={quest}
-                    learner={isStudent}
-                    next={isStudent && quest.id === nextQuest?.id && !quest.is_completed}
-                    selected={quest.id === selectedQuestId}
-                    onSelect={() => setSelectedQuestId(quest.id)}
-                    onOpen={isStudent ? () => router.push(questHref(quest)) : undefined}
-                  />)}
-                </div>
-              )}
-            </>
-          ))}
+      {/* Quest Card Grid: Decluttered, balanced 2-column layout */}
+      {visibleQuests.length === 0 ? (
+        <div className="empty-state quest-filter-empty">
+          <h2>No quests match that view</h2>
+          <p>Try another filter or a different search term.</p>
+          <button
+            className="button button-outline"
+            type="button"
+            onClick={clearFilters}
+          >
+            Show all quests
+          </button>
+        </div>
+      ) : (
+        <div className="quest-grid-expanded activity-preview-list">
+          {visibleQuests.map((quest) => <QuestCard
+            key={quest.id}
+            quest={quest}
+            sourceWorkshops={isStudent ? workshopsByQuest.get(quest.id) ?? [] : undefined}
+            learner={isStudent}
+            next={isStudent && quest.id === nextQuest?.id && !quest.is_completed}
+            selected={quest.id === selectedQuestId}
+            onSelect={() => setSelectedQuestId(quest.id)}
+            onOpen={isStudent ? () => router.push(questHref(quest)) : undefined}
+            preview={isStudent && quest.id === selectedQuestId && (quest.activity_type === "challenge" || quest.activity_type === "quiz") && (
+              <ActivityPerformancePreview kind={quest.activity_type} activityId={quest.id} title={quest.title || quest.topic_concept}
+                details={{ number: questNumber(quest), topic: quest.topic_concept, difficulty: quest.difficulty_level,
+                  xp: quest.xp_reward, closesAt: quest.closes_at, isClosed: quest.is_closed }}
+                onClose={() => setSelectedQuestId(null)} />
+            )}
+          />)}
         </div>
       )}
-    </div>
+    </>
   );
 }
 

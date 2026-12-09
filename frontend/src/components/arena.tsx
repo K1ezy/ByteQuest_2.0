@@ -160,7 +160,7 @@ export default function Arena({ activityId }: { activityId: string }) {
   const router = useRouter();
   const [quest, setQuest] = useState<Quest | null>(null);
   const [trackActivities, setTrackActivities] = useState<Quest[]>([]);
-  const { id: userId, role, enrolled_language: language } = useShellProfile();
+  const { id: userId, role } = useShellProfile();
   const [code, setCode] = useState("");
   const [starter, setStarter] = useState("");
   type SyncState = "synced" | "saving" | "saved-local" | "error";
@@ -347,7 +347,7 @@ export default function Arena({ activityId }: { activityId: string }) {
         if (!active) return;
         setTrackActivities(activities);
         const target = activities.find((item) => item.id === activityId && item.activity_type === "challenge");
-        if (!target) throw new Error("This published challenge is not available on your selected language track.");
+        if (!target) throw new Error("This challenge isn’t shared in any of your workshops.");
         setQuest(target);
         const savedRun = readSampleRun(`bytequest:sample-job:${userId}:${target.id}`);
         setSampleRun(savedRun);
@@ -365,7 +365,7 @@ export default function Arena({ activityId }: { activityId: string }) {
           if (value.reviewed.some((hint) => hint.body) || value.ai_hints.length) setHintsOpen(true);
         }).catch((error) => { if (active) setHintError(getErrorMessage(error)); });
 
-        const defaultCode = target.starter_code || starterCode(language);
+        const defaultCode = target.starter_code || starterCode(target.language);
         setStarter(defaultCode);
 
         // Restore any unsynced account-scoped backup before the server draft.
@@ -410,7 +410,7 @@ export default function Arena({ activityId }: { activityId: string }) {
     }
     void load();
     return () => { active = false; };
-  }, [activityId, language, role, userId]);
+  }, [activityId, role, userId]);
 
   useEffect(() => {
     if (!questId || !draftLoaded) return;
@@ -598,8 +598,8 @@ export default function Arena({ activityId }: { activityId: string }) {
     }
   }
 
-  const languageName = LANGUAGE_NAMES[language] ?? language;
-  const monacoLanguage = language === "cpp" ? "cpp" : language;
+  const languageName = quest ? LANGUAGE_NAMES[quest.language] ?? quest.language : "";
+  const monacoLanguage = quest?.language;
   const evaluation = result?.evaluation;
   const visibleResults = evaluation?.test_results?.filter((test) => !test.is_hidden) ?? [];
   const activeCase = visibleResults[activeCaseIndex] ?? visibleResults[0];
@@ -699,7 +699,7 @@ export default function Arena({ activityId }: { activityId: string }) {
           </nav>
 
           <header className="arena-head">
-            <p className="eyebrow-label">Quest #{quest.position ?? quest.sequence_order} · Code challenge · {languageName}</p>
+            <p className="eyebrow-label">#{quest.position ?? quest.sequence_order} · Code challenge · {languageName}</p>
             <h1 id="arena-title">{quest.title || "Untitled challenge"}</h1>
             <ul className="arena-facts" aria-label="Challenge details">
               <li className="tag">{quest.topic_concept}</li>

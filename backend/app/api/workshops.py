@@ -4,6 +4,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -17,9 +18,7 @@ from app.core.security import get_current_user
 from app.models.entities import (
     ActivityKind,
     ActivityAttempt,
-    Exam,
-    ExamAssignment,
-    ExamAttempt,
+    InstructionalDocument,
     LearningActivity,
     Profile,
     ProgrammingLang,
@@ -36,6 +35,9 @@ from app.services.attempt_visibility import (
 from app.services.course_access import student_exam_course_clause
 from app.services.gamification.mastery_map import first_visible_completions
 from app.services.gamification.solve_quality import best_challenge_stars
+from app.services.materials import get_workshop_lesson, workshop_lessons
+from app.services.storage.supabase_storage import StorageError, pdf_storage
+from app.services.workspace_common import as_aware
 
 router = APIRouter(prefix="/api/v1/workshops", tags=["Workshops"])
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -114,6 +116,7 @@ class WorkshopQuest(BaseModel):
     problem_statement: str | None
     starter_code: None = None
     is_completed: bool
+    completed_at: datetime | None = None
     stars: int | None
     is_closed: bool
     can_open: bool
@@ -131,6 +134,8 @@ class WorkshopView(WorkshopClassroomDetails):
     joining_enabled: bool
     archived: bool
     owner_name: str
+    owner_avatar_url: str | None = None
+    cover_image: str | None = None
     member_count: int
     activity_ids: list[uuid.UUID]
     activities: list[WorkshopActivityView]
@@ -195,6 +200,21 @@ class WorkshopProgress(BaseModel):
     students: list[WorkshopProgressRow]
 
 
+class WorkshopLesson(BaseModel):
+    document_id: uuid.UUID
+    title: str
+    description: str | None
+    practice_status: Literal["ready", "indexing", "unavailable"]
+
+
+def _lesson_view(lesson: InstructionalDocument) -> WorkshopLesson:
+    practice_status = {"completed": "ready", "processing": "indexing"}.get(lesson.processing_status, "unavailable")
+    return WorkshopLesson(
+        document_id=lesson.id, title=lesson.title, description=lesson.description,
+        practice_status=practice_status,
+    )
+
+
 def can_manage(workshop: Workshop, user: Profile) -> bool:
     return user.role == UserRole.admin or (
         user.role == UserRole.instructor and workshop.created_by == user.id
@@ -229,6 +249,7 @@ def _published_activities(
         return []
     available_ids = db.query(LearningActivity.id).filter(
         LearningActivity.id.in_(unique_ids),
+        LearningActivity.destination_workshop_id.is_(None),
         LearningActivity.language == language,
         *_shareable_activity_filters(owner_id),
     ).all()
@@ -257,32 +278,23 @@ def _activity_links(db: Session, workshop_ids: list[uuid.UUID], *, visible_only:
     )
 
 
-def _published_exam_dates(db: Session, workshop_ids: list[uuid.UUID], user: Profile):
-    query = db.query(Exam).select_from(Exam).join(ExamAssignment, ExamAssignment.exam_id == Exam.id).filter(
-        ExamAssignment.workshop_id.in_(workshop_ids),
-        Exam.published_at.is_not(None),
-    )
-    if user.role == UserRole.student:
-        return query.filter(student_exam_course_clause(user.id))
-    if user.role == UserRole.instructor:
-        return query.join(Workshop, Workshop.id == ExamAssignment.workshop_id).filter(Workshop.created_by == user.id)
-    return query
-
 
 def _workshop_views(db: Session, rows: list[Workshop], user: Profile) -> list[WorkshopView]:
     ids = [workshop.id for workshop in rows]
     if not ids:
         return []
-    owners = dict(db.query(Profile.id, func.coalesce(func.nullif(Profile.display_name, ""), Profile.username))
-                  .filter(Profile.id.in_({workshop.created_by for workshop in rows})).all())
+    owners = {
+        owner.id: owner
+        for owner in db.query(
+            Profile.id, func.coalesce(func.nullif(Profile.display_name, ""), Profile.username).label("name"), Profile.avatar_url,
+        ).filter(Profile.id.in_({workshop.created_by for workshop in rows}))
+    }
     counts = dict(db.query(WorkshopMember.workshop_id, func.count(WorkshopMember.profile_id))
                   .filter(WorkshopMember.workshop_id.in_(ids))
                   .group_by(WorkshopMember.workshop_id).all())
     activities: dict[uuid.UUID, list[WorkshopActivityView]] = {workshop_id: [] for workshop_id in ids}
     now = datetime.now(timezone.utc)
-    next_closes = dict(_published_exam_dates(db, ids, user).with_entities(
-        ExamAssignment.workshop_id, func.min(Exam.closes_at),
-    ).filter(Exam.closes_at > now).group_by(ExamAssignment.workshop_id).all())
+    next_closes: dict[uuid.UUID, datetime] = {}
     for link, closes_at, closed_at in _activity_links(db, ids).add_columns(
         LearningActivity.closes_at, LearningActivity.closed_at,
     ):
@@ -307,7 +319,9 @@ def _workshop_views(db: Session, rows: list[Workshop], user: Profile) -> list[Wo
             join_code=workshop.join_code if can_manage(workshop, user) else None,
             joining_enabled=workshop.joining_enabled,
             archived=workshop.archived_at is not None,
-            owner_name=owners[workshop.created_by],
+            owner_name=owners[workshop.created_by].name,
+            owner_avatar_url=owners[workshop.created_by].avatar_url,
+            cover_image=workshop.cover_image,
             member_count=counts.get(workshop.id, 0),
             activity_ids=[link.activity_id for link in activities[workshop.id]],
             activities=activities[workshop.id],
@@ -398,10 +412,13 @@ def join_workshop(
         raise HTTPException(404, "No workshop matches that code.")
     if workshop.archived_at is not None or not workshop.joining_enabled:
         raise HTTPException(409, CLOSED_JOIN_MESSAGE)
-    if current_user.role == UserRole.student and workshop.language != current_user.enrolled_language:
-        raise HTTPException(409, "This workshop uses a different language track. Change your track before joining.")
     if not db.query(WorkshopMember.id).filter_by(workshop_id=workshop.id, profile_id=current_user.id).first():
-        db.add(WorkshopMember(workshop_id=workshop.id, profile_id=current_user.id))
+        from app.services.ml_predictor.shadow import capture_assignment_predictions
+        joined_at = datetime.now(timezone.utc)
+        db.add(WorkshopMember(workshop_id=workshop.id, profile_id=current_user.id, joined_at=joined_at))
+        db.flush()
+        for _, activity in _activity_links(db, [workshop.id]).add_entity(LearningActivity):
+            capture_assignment_predictions(db, activity, joined_at, workshop_id=workshop.id, student_id=current_user.id)
     db.commit()
     return _view(db, workshop, current_user)
 
@@ -501,6 +518,15 @@ def _workshop_students(db: Session, workshop_id: uuid.UUID):
     ).order_by(Profile.username, Profile.id)
 
 
+def workshop_report_scope(db: Session, workshop_id: uuid.UUID, instructor: Profile) -> tuple[list[Profile], list[uuid.UUID]]:
+    workshop = get_workshop(db, workshop_id, instructor, manage=True)
+    if workshop.archived_at is not None:
+        raise HTTPException(404, "Active Workshop not found.")
+    students = _workshop_students(db, workshop.id).all()
+    activity_ids = [link.activity_id for link in _activity_links(db, [workshop.id])]
+    return students, activity_ids
+
+
 @router.get("/{workshop_id}/progress", response_model=WorkshopProgress)
 def workshop_progress(
     workshop_id: uuid.UUID,
@@ -535,7 +561,7 @@ def workshop_progress(
 
 def _remove_student(db: Session, workshop: Workshop, profile_id: uuid.UUID) -> Response:
     require_open(workshop)
-    # Exam start also locks this profile before checking assignment.
+    # Lock the learner while changing membership.
     student = db.query(Profile.id).filter(
         Profile.id == profile_id, Profile.role == UserRole.student,
     ).with_for_update().one_or_none()
@@ -544,14 +570,6 @@ def _remove_student(db: Session, workshop: Workshop, profile_id: uuid.UUID) -> R
     ).one_or_none()
     if student is None or membership is None:
         raise HTTPException(404, "Workshop student not found.")
-    active_exam = db.query(ExamAttempt.id).join(ExamAssignment, ExamAssignment.exam_id == ExamAttempt.exam_id).filter(
-        ExamAssignment.workshop_id == workshop.id,
-        ExamAttempt.student_id == profile_id,
-        ExamAttempt.status == "active",
-        ExamAttempt.submitted_at.is_(None),
-    ).first()
-    if active_exam:
-        raise HTTPException(409, "This student has an exam in progress for this workshop.")
     db.delete(membership)
     db.commit()
     return Response(status_code=204)
@@ -582,6 +600,49 @@ def leave_workshop(
     return _remove_student(db, workshop, current_user.id)
 
 
+@router.get("/{workshop_id}/materials", response_model=list[WorkshopLesson])
+def list_workshop_materials(
+    workshop_id: uuid.UUID, response: Response,
+    user: Profile = Depends(get_current_user), db: Session = Depends(get_db),
+) -> list[WorkshopLesson]:
+    get_workshop(db, workshop_id, user)
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = workshop_lessons(db, workshop_id, user).order_by(
+        InstructionalDocument.created_at.desc(), InstructionalDocument.id.desc(),
+    )
+    return [_lesson_view(row) for row in rows]
+
+
+@router.get("/{workshop_id}/materials/{document_id}", response_model=WorkshopLesson)
+def read_workshop_material(
+    workshop_id: uuid.UUID, document_id: uuid.UUID, response: Response,
+    user: Profile = Depends(get_current_user), db: Session = Depends(get_db),
+) -> WorkshopLesson:
+    response.headers["Cache-Control"] = "private, no-store"
+    return _lesson_view(get_workshop_lesson(db, workshop_id, document_id, user))
+
+
+@router.get("/{workshop_id}/materials/{document_id}/download", response_class=Response)
+async def download_workshop_material(
+    workshop_id: uuid.UUID, document_id: uuid.UUID,
+    user: Profile = Depends(get_current_user), db: Session = Depends(get_db),
+) -> Response:
+    lesson = get_workshop_lesson(db, workshop_id, document_id, user)
+    storage_path = lesson.storage_path
+    db.rollback()
+    try:
+        content = await pdf_storage.download(storage_path)
+    except StorageError:
+        raise HTTPException(502, "The PDF is temporarily unavailable. Try again.") from None
+    lesson = get_workshop_lesson(db, workshop_id, document_id, user)
+    filename = quote(lesson.uploaded_original_name or "lesson.pdf", safe="")
+    return Response(content, media_type="application/pdf", headers={
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.get("/{workshop_id}/activities", response_model=list[WorkshopQuest])
 def workshop_activity_details(
     workshop_id: uuid.UUID,
@@ -591,10 +652,9 @@ def workshop_activity_details(
     workshop = get_workshop(db, workshop_id, current_user)
     rows = _activity_links(db, [workshop.id]).add_entity(LearningActivity).all()
     is_student = current_user.role == UserRole.student
-    on_track = current_user.enrolled_language == workshop.language
-    completed = set()
+    completed = {}
     stars = {}
-    if is_student and on_track and rows:
+    if is_student and rows:
         completed = first_visible_completions(db, current_user.id, [activity.id for _, activity in rows])
         stars = best_challenge_stars(db, current_user.id, [
             activity.id for _, activity in rows if activity.activity_type == ActivityKind.challenge
@@ -602,13 +662,14 @@ def workshop_activity_details(
     now = datetime.now(timezone.utc)
     items = []
     for link, activity in rows:
-        can_open = is_student and on_track and activity_has_opened(activity, now)
+        can_open = is_student and activity_has_opened(activity, now)
         items.append(WorkshopQuest(
             id=activity.id, title=activity.title, activity_type=activity.activity_type, language=activity.language,
             topic_concept=activity.topic_concept, difficulty_level=activity.difficulty_level,
             sequence_order=activity.sequence_order, added_at=link.added_at, xp_reward=activity.xp_reward,
             problem_statement=activity.problem_statement if not is_student or can_open else None,
-            is_completed=activity.id in completed, stars=stars.get(activity.id), is_closed=activity_is_closed(activity, now),
+            is_completed=activity.id in completed, completed_at=as_aware(completed.get(activity.id)),
+            stars=stars.get(activity.id), is_closed=activity_is_closed(activity, now),
             can_open=can_open, opens_at=activity.opens_at,
         ))
     return items
@@ -625,6 +686,7 @@ def workshop_activity_catalog(
     rows = db.query(LearningActivity.id, LearningActivity.title, LearningActivity.topic_concept,
                     LearningActivity.activity_type).filter(
         LearningActivity.language == workshop.language,
+        LearningActivity.destination_workshop_id.is_(None),
         LearningActivity.id.not_in(shared),
         *_shareable_activity_filters(workshop.created_by),
     ).order_by(LearningActivity.sequence_order, LearningActivity.id).all()
@@ -651,6 +713,11 @@ def add_workshop_activities(
     db.add_all(WorkshopActivity(workshop_id=workshop.id, activity_id=activity_id,
                                topic=payload.topic or None, position=position)
                for position, activity_id in enumerate(new_ids, start))
+    if new_ids:
+        from app.services.ml_predictor.shadow import capture_assignment_predictions
+        assigned_at = datetime.now(timezone.utc)
+        for activity in db.query(LearningActivity).filter(LearningActivity.id.in_(new_ids)):
+            capture_assignment_predictions(db, activity, assigned_at, workshop_id=workshop.id)
     db.commit()
     return _view(db, workshop, current_user)
 
@@ -783,14 +850,8 @@ def workshop_upcoming(
         LearningActivity.closes_at > now,
         LearningActivity.closes_at <= through,
     ).all()
-    exams = _published_exam_dates(db, [workshop.id], current_user).filter(
-        Exam.closes_at > now, Exam.opens_at <= through,
-    ).all()
     items = [UpcomingItem(
         id=activity.id, title=activity.title or activity.topic_concept, kind=activity.activity_type.value,
         opens_at=activity.opens_at, closes_at=activity.closes_at,
     ) for _, activity in activities]
-    items.extend(UpcomingItem(
-        id=exam.id, title=exam.title, kind="exam", opens_at=exam.opens_at, closes_at=exam.closes_at,
-    ) for exam in exams)
     return sorted(items, key=lambda item: (item.closes_at, item.id))

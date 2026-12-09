@@ -55,6 +55,17 @@ _PARTITION_KEYS = (
     "accuracy", "precision", "recall", "f1_score", "roc_auc", "average_precision",
     "brier_score", "confusion_matrix", "roc_curve", "pr_curve",
 )
+_POINT_METRIC_KEYS = (
+    "accuracy", "precision", "recall", "f1_score", "roc_auc", "average_precision", "brier_score",
+)
+_ADEQUACY_KEYS = (
+    "min_test_learners", "min_rows_per_class", "recruitment_goal_test_learners",
+    "test_learners", "test_rows_per_class", "met", "recruitment_goal_met",
+)
+_REPORT_MODELS = ("logreg", "random_forest")
+_REPORT_LANGUAGES = ("python", "cpp", "java")
+_HISTORY_STRATA = ("no_history", "below_minimum", "eligible_at_submission")
+_COVERAGE_HISTORY_GROUPS = ("no_history", "below_minimum", "eligible")
 
 
 def _partition_report(scores: dict[str, Any]) -> dict[str, Any]:
@@ -76,11 +87,197 @@ def _scores_only(by_name: Any) -> dict[str, Any]:
     }
 
 
+def _point_metrics_only(by_model: Any) -> dict[str, Any]:
+    if not isinstance(by_model, dict):
+        return {}
+    return {
+        name: {key: values[key] for key in _POINT_METRIC_KEYS if key in values}
+        for name in _REPORT_MODELS
+        if isinstance((values := by_model.get(name)), dict)
+    }
+
+
+def _adequacy_only(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    return {key: raw[key] for key in _ADEQUACY_KEYS if key in raw}
+
+
+def _group_metrics_only(raw: Any, allowed_groups: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    sanitized: dict[str, Any] = {}
+    for group in allowed_groups:
+        entry = raw.get(group)
+        if not isinstance(entry, dict):
+            continue
+        sanitized[group] = {
+            "adequacy": _adequacy_only(entry.get("adequacy")),
+            "first_submission_pass_rate": entry.get("first_submission_pass_rate"),
+            "models": _point_metrics_only(entry.get("models")),
+        }
+    return sanitized
+
+
+def _paired_ap_only(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    interval = raw.get("interval")
+    return {
+        "contrast": raw.get("contrast"),
+        "difference": raw.get("difference"),
+        "interval": (
+            {"low": interval.get("low"), "high": interval.get("high")}
+            if isinstance(interval, dict) else None
+        ),
+        "level": raw.get("level"),
+        "resamples_with_both_outcomes": raw.get("resamples_with_both_outcomes"),
+        "skipped_single_class": raw.get("skipped_single_class"),
+        "indicative_only": raw.get("indicative_only"),
+    }
+
+
+def _reliability_only(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    bins = raw.get("bins")
+    clean_bins = [
+        {
+            key: bucket.get(key)
+            for key in ("range", "count", "sparse", "mean_predicted", "observed_pass_rate")
+        }
+        for bucket in (bins if isinstance(bins, list) else [])
+        if isinstance(bucket, dict)
+    ]
+    return {"brier_score": raw.get("brier_score"), "bins": clean_bins}
+
+
+def _calibration_only(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
+    return {
+        "calibration_partition": raw.get("calibration_partition"),
+        "evaluation_partition": raw.get("evaluation_partition"),
+        "min_validation_outcomes_per_class": raw.get("min_validation_outcomes_per_class"),
+        "models": {
+            name: {
+                "original": _reliability_only(entry.get("original")),
+                "sigmoid": _reliability_only(entry.get("sigmoid")),
+            }
+            for name in _REPORT_MODELS
+            if isinstance((entry := models.get(name)), dict)
+        },
+    }
+
+
+def _coverage_bucket_only(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    props = raw.get("proportions") if isinstance(raw.get("proportions"), dict) else {}
+    ungraded = raw.get("ungraded_breakdown")
+    no_sub = raw.get("no_submission_breakdown")
+    medians = raw.get("median_prior_graded_attempts") if isinstance(raw.get("median_prior_graded_attempts"), dict) else {}
+    comp = raw.get("prior_history_comparison")
+    clean_comp = None
+    if isinstance(comp, dict):
+        clean_comp = {}
+        for side in ("with_valid_grade", "without_valid_grade"):
+            item = comp.get(side)
+            if isinstance(item, dict):
+                clean_comp[side] = {
+                    key: item[key]
+                    for key in ("count", "median_prior_graded_attempts", "median_prior_graded_tasks")
+                    if key in item
+                }
+    return {
+        "assigned": raw.get("assigned"),
+        "no_submission": raw.get("no_submission"),
+        "ungraded": raw.get("ungraded"),
+        "graded": raw.get("graded"),
+        "proportions": {
+            status: props.get(status)
+            for status in ("no_submission", "ungraded", "graded")
+        } if props else None,
+        "ungraded_breakdown": (
+            {"failed": ungraded.get("failed"), "pending": ungraded.get("pending")}
+            if isinstance(ungraded, dict) else None
+        ),
+        "no_submission_breakdown": (
+            {
+                "abandoned": no_sub.get("abandoned"),
+                "start_status_unknown": no_sub.get("start_status_unknown"),
+            }
+            if isinstance(no_sub, dict) else None
+        ),
+        "first_submission_pass_rate": raw.get("first_submission_pass_rate"),
+        "median_prior_graded_attempts": {
+            status: medians.get(status)
+            for status in ("no_submission", "ungraded", "graded")
+        } if medians else None,
+        "prior_history_comparison": clean_comp,
+    }
+
+
+def _coverage_only(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("overall"), dict):
+        return None
+    by_course_raw = raw.get("by_course") if isinstance(raw.get("by_course"), dict) else {}
+    by_course: dict[str, dict[str, Any]] = {}
+    for course_id, langs in by_course_raw.items():
+        if not isinstance(langs, dict):
+            continue
+        clean_langs = {
+            lang: bucket
+            for lang in _REPORT_LANGUAGES
+            if (bucket := _coverage_bucket_only(langs.get(lang))) is not None
+        }
+        if clean_langs:
+            by_course[str(course_id)] = clean_langs
+    by_history_raw = raw.get("by_prior_history_group") if isinstance(raw.get("by_prior_history_group"), dict) else {}
+    by_diff_raw = raw.get("by_difficulty") if isinstance(raw.get("by_difficulty"), dict) else {}
+    by_topic_raw = raw.get("by_topic") if isinstance(raw.get("by_topic"), dict) else {}
+    return {
+        "overall": _coverage_bucket_only(raw.get("overall")),
+        "history_basis": raw.get("history_basis"),
+        "min_prior_tasks": raw.get("min_prior_tasks"),
+        "by_course": by_course,
+        "by_prior_history_group": {
+            group: bucket
+            for group in _COVERAGE_HISTORY_GROUPS
+            if (bucket := _coverage_bucket_only(by_history_raw.get(group))) is not None
+        },
+        "by_difficulty": {
+            str(level): bucket
+            for level, entry in by_diff_raw.items()
+            if (bucket := _coverage_bucket_only(entry)) is not None
+        },
+        "by_topic": {
+            str(topic): bucket
+            for topic, entry in by_topic_raw.items()
+            if (bucket := _coverage_bucket_only(entry)) is not None
+        },
+    }
+
+
 def _sanitized_report(metrics: dict[str, Any]) -> dict[str, Any]:
     """Allowlist the validated metrics summary for the faculty evaluation view."""
-    live = (metrics.get("supplementary") or {}).get("live_eligible")
+    supplementary_raw = metrics.get("supplementary")
+    supplementary_raw = supplementary_raw if isinstance(supplementary_raw, dict) else {}
+    live = supplementary_raw.get("live_eligible")
     live = live if isinstance(live, dict) else {}
-    return {
+    history = _group_metrics_only(supplementary_raw.get("pre_submission_history"), _HISTORY_STRATA)
+    supplementary: dict[str, Any] = {}
+    if live:
+        supplementary["live_eligible"] = {
+            "min_prior_tasks": live.get("min_prior_tasks"),
+            "models": _scores_only(live.get("models")),
+            "baselines": _scores_only(live.get("baselines")),
+        }
+    if history:
+        supplementary["pre_submission_history"] = history
+
+    report: dict[str, Any] = {
         "model_version": metrics.get("model_version"),
         "dataset_source": metrics.get("dataset_source"),
         "research_approved": metrics.get("research_approved"),
@@ -106,15 +303,22 @@ def _sanitized_report(metrics: dict[str, Any]) -> dict[str, Any]:
             for name, intervals in (metrics.get("confidence_intervals") or {}).items()
             if isinstance(intervals, dict)
         },
-        "adequacy": metrics.get("adequacy") or {},
-        "supplementary": {
-            "live_eligible": {
-                "min_prior_tasks": live.get("min_prior_tasks"),
-                "models": _scores_only(live.get("models")),
-                "baselines": _scores_only(live.get("baselines")),
-            }
-        } if live else {},
+        "adequacy": _adequacy_only(metrics.get("adequacy")),
+        "supplementary": supplementary,
     }
+    paired = _paired_ap_only(metrics.get("paired_average_precision"))
+    if paired is not None:
+        report["paired_average_precision"] = paired
+    by_language = _group_metrics_only(metrics.get("by_language"), _REPORT_LANGUAGES)
+    if by_language:
+        report["by_language"] = by_language
+    calibration = _calibration_only(metrics.get("calibration"))
+    if calibration is not None:
+        report["calibration"] = calibration
+    coverage = _coverage_only(metrics.get("assignment_coverage"))
+    if coverage is not None:
+        report["assignment_coverage"] = coverage
+    return report
 
 
 @dataclass(frozen=True)
@@ -360,7 +564,7 @@ def predict_student_success(
             )
         )
     elif as_of is not None:
-        history_query = history_query.filter(ActivityAttempt.created_at <= as_of)
+        history_query = history_query.filter(ActivityAttempt.created_at < as_of)
 
     history = [
         {
@@ -386,7 +590,7 @@ def predict_student_success(
     # The snapshot moment is t0. Rows were already limited to the source
     # attempt above; the cutoff sits just after it so that attempt counts.
     cutoff = as_of or datetime.now(timezone.utc)
-    if history:
+    if history and source_attempt is not None:
         cutoff = max(cutoff, max(row["created_at"] for row in history) + timedelta(microseconds=1))
     features = extract_features_from_dataframe(
         history,

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef } from "react";
+import { Suspense, useEffect, useRef } from "react";
 import { ChatConversation } from "@/components/chat/chat-conversation";
 import { ChatWorkspace } from "@/components/chat/chat-workspace";
 import { useChat } from "@/components/chat/chat-provider";
@@ -9,6 +9,10 @@ import { useChatViewport } from "@/components/chat/use-chat-viewport";
 import { canOpenPath, internalPath, primaryNavigation } from "@/lib/navigation";
 
 export default function ChatPage() {
+  return <Suspense fallback={<p role="status">Loading chat…</p>}><ChatPageContent /></Suspense>;
+}
+
+function ChatPageContent() {
   const { signedIn, returnPath, role } = useChat();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const viewportRef = useChatViewport<HTMLDivElement>();

@@ -1,8 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import type { CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import { useApi } from "@/components/workspace/ui";
+import { workshopLanguages } from "@/components/workshops/workshop-ui";
+import type { ProgrammingLanguage } from "@/lib/types";
 
 interface LeaderboardEntry {
   rank: number;
@@ -19,14 +21,21 @@ interface LeaderboardStanding {
   current_level: number;
 }
 
+interface LeaderboardWorkshop {
+  id: string;
+  name: string;
+  language: ProgrammingLanguage;
+}
+
+/** One Workshop's Class leaderboard (ADR 0001), plus the caller's Workshops to switch between. */
 export interface LeaderboardData {
-  track: string;
+  workshop: LeaderboardWorkshop | null;
+  workshops: LeaderboardWorkshop[];
   entries: LeaderboardEntry[];
   you: LeaderboardStanding | null;
   total_ranked: number;
 }
 
-const TRACK_LABEL: Record<string, string> = { python: "Python", cpp: "C++", java: "Java" };
 const MEDAL: Record<number, string> = { 1: "🥇", 2: "🥈", 3: "🥉" };
 export const CHOOSE_HANDLE_HREF = "/profile?edit=handle";
 
@@ -64,9 +73,9 @@ function Standing({ you, total }: { you: LeaderboardStanding; total: number }) {
     <section className="leaderboard-standing" aria-labelledby="your-standing-title">
       <div className="leaderboard-standing-rank" aria-hidden="true">{you.rank ? `#${you.rank}` : "—"}</div>
       <div className="leaderboard-standing-copy">
-        <h2 id="your-standing-title">
+        <h3 id="your-standing-title">
           {you.rank ? `You're #${you.rank} of ${total} ranked ${total === 1 ? "learner" : "learners"}` : "You're not ranked yet"}
-        </h2>
+        </h3>
         <p>
           {you.rank
             ? `${you.xp_points.toLocaleString()} XP · Level ${you.current_level}`
@@ -85,8 +94,10 @@ function Standing({ you, total }: { you: LeaderboardStanding; total: number }) {
 }
 
 export function Leaderboard() {
-  const { data, loading, error, reload } = useApi<LeaderboardData>("/quests/leaderboard");
-  const track = data ? TRACK_LABEL[data.track] ?? data.track.toUpperCase() : "your";
+  const [workshopId, setWorkshopId] = useState<string | null>(null);
+  const { data, loading, error, reload } = useApi<LeaderboardData>(
+    workshopId ? `/quests/leaderboard?workshop_id=${encodeURIComponent(workshopId)}` : "/quests/leaderboard", true);
+  const workshop = data?.workshop ?? null;
   const entries = data?.entries ?? [];
   const you = data?.you ?? null;
   const youOutsideTop = Boolean(you?.rank) && !entries.some((entry) => entry.is_me);
@@ -95,11 +106,19 @@ export function Leaderboard() {
     <div className="leaderboard-full-view">
       <div className="leaderboard-header-row">
         <div>
-          <p className="eyebrow-label">Track rankings</p>
-          <h1>Leaderboard</h1>
-          <p className="leaderboard-desc">Top learners on the {track} track. Earn XP by passing code challenges and concept quizzes.</p>
+          <h2>Leaderboard</h2>
+          {workshop && <p className="leaderboard-desc">Top learners in {workshop.name}. Earn XP by passing code challenges and concept quizzes.</p>}
         </div>
-        <Link href="/quests" className="button button-outline leaderboard-back">← Back to Quest Map</Link>
+        {data && data.workshops.length > 1 ? (
+          <label className="ws-field leaderboard-workshop-picker">
+            <span>Workshop</span>
+            <select value={workshop?.id ?? ""} onChange={(event) => setWorkshopId(event.target.value)}>
+              {data.workshops.map((item) => (
+                <option key={item.id} value={item.id}>{item.name} · {workshopLanguages[item.language]}</option>
+              ))}
+            </select>
+          </label>
+        ) : null}
       </div>
 
       {loading && !data ? (
@@ -112,15 +131,20 @@ export function Leaderboard() {
           <p className="notice warning" role="alert">{error}</p>
           <button type="button" className="button button-outline small" onClick={reload}>Try again</button>
         </section>
+      ) : data && !workshop ? (
+        <section className="panel leaderboard-panel">
+          <p>Join a workshop to see your class leaderboard.</p>
+          <Link className="button button-outline small" href="/workshops">Go to Workshops</Link>
+        </section>
       ) : data ? (
         <>
           {you ? <Standing you={you} total={data.total_ranked} /> : null}
 
           <section className="panel leaderboard-panel" aria-labelledby="top-learners-title">
-            <h2 id="top-learners-title" className="sr-only">Top learners</h2>
+            <h3 id="top-learners-title" className="sr-only">Top learners</h3>
             {entries.length === 0 ? (
               <div className="leaderboard-empty">
-                <p>No one on the {track} track has earned XP yet.</p>
+                <p>No one in {workshop?.name} has earned XP yet.</p>
                 <Link className="button button-primary small" href="/quests">Start a quest to claim the top spot</Link>
               </div>
             ) : (

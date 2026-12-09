@@ -6,6 +6,7 @@ desktop.ini
 # Environment Variables & Secrets
 .env
 .env.local
+/frontend/test-results/
 .env.*.local
 *.env
 /infra/.env
@@ -75,6 +76,9 @@ ml_pipeline/artifacts/development/
 ml_pipeline/artifacts/runs/
 !ml_pipeline/artifacts/.gitkeep
 ml_pipeline/data/raw/
+# Research exports from scripts.export_ml_dataset: student data, never committed.
+ml_pipeline/data/*.csv
+ml_pipeline/ten_model_inputs/
 *.h5
 *.pkl
 

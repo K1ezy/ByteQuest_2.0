@@ -1,5 +1,8 @@
 "use client";
 
+import { MetricInfo } from "@/components/insights/metric-card";
+import { classPassedSentence, notStartedSentence, weekChange } from "@/lib/takeaway";
+import { MetricCard } from "@/components/insights/metric-card";
 import Link from "next/link";
 
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -20,6 +23,7 @@ import {
   useApi,
 } from "@/components/workspace/ui";
 import { Gradebook } from "@/components/instructor/gradebook";
+import { languageList } from "@/components/workshops/workshop-ui";
 import {
   formatDateTime,
   getStudentPerformance,
@@ -28,10 +32,10 @@ import {
 } from "@/lib/workspace";
 
 import { metrics } from "@/lib/insight-metrics";
-import { PageHeader, Section, StatStrip, RowSkeleton, InlineError, InlineEmpty } from "@/components/instructor/course-ui";
+import { PageHeader, Section, RowSkeleton, InlineError, InlineEmpty } from "@/components/instructor/course-ui";
 import { MeasureDefinitions, UpdatedAt } from "@/components/insights/ui";
 import { type Dashboard, type Detail, PERIODS, READINESS_MESSAGES, isPeriod } from "../ml/types";
-import { LearnerForecast, Trend, compareNumbers, outlookOf, forecastTone } from "./forecasts";
+import { LearnerForecast, OutlookLegend, Trend, compareNumbers, outlookOf, forecastTone } from "./forecasts";
 
 /** One advisory note wherever forecasts appear, so instructors read them the same way. */
 const OUTLOOK_NOTE = "Outlook estimates each consented learner's chance that their first submission on their next coding challenge passes. It is advisory, for instructors only: students never see it, and it changes no grade or access.";
@@ -47,8 +51,9 @@ function FacultyPerformance() {
   const inactive = searchParams.get("inactive") === "1";
   const rawPeriod = searchParams.get("period");
   const period = isPeriod(rawPeriod) ? rawPeriod : "all";
-  const ml = useApi<Dashboard>(courseId ? "/faculty/ml?" + new URLSearchParams({ course_id: courseId, period }) : null, true);
-  const forecastData = ml.data?.period === period ? ml.data : null;
+  const [scale, setScale] = useState<"weekly" | "daily">("weekly");
+  const ml = useApi<Dashboard>(courseId ? "/faculty/ml?" + new URLSearchParams({ course_id: courseId, period, scale }) : null, true);
+  const forecastData = ml.data?.period === period && ml.data.trend_scale === scale ? ml.data : null;
   const available = forecastData?.readiness.forecasts_available;
   const [outlook, setOutlook] = useState("");
   const [sort, setSort] = useState("name");
@@ -137,7 +142,12 @@ function FacultyPerformance() {
           options={PERIODS.map(p => ({ ...p }))}/>
         <p className="ws-muted">The period changes reported history only. It never changes model inputs, the next activity, or whether a forecast is available.</p>
         {ml.error && <InlineError onRetry={ml.reload}/>}
-        {forecastData ? <Trend points={forecastData.trend} events={forecastData.summary.graded_events} timezone={forecastData.aggregation_timezone} label="Class score trend"/> : ml.loading && <RowSkeleton/>}
+        <div className="quest-filters" role="group" aria-label="Time scale">
+          {(["weekly", "daily"] as const).map(value => <button type="button" key={value} className="filter-button"
+            aria-pressed={scale === value} onClick={() => setScale(value)}>{value === "weekly" ? "Weekly" : "Daily"}</button>)}
+        </div>
+        {forecastData ? <Trend points={forecastData.trend} events={forecastData.summary.graded_events} timezone={forecastData.aggregation_timezone}
+          label="Class first-try average" scale={scale}/> : ml.loading && <RowSkeleton/>}
         {forecastData && !available && <p className="ws-muted">{READINESS_MESSAGES[forecastData.readiness.status] || READINESS_MESSAGES.unavailable} Once it&apos;s on, an Outlook column appears. {OUTLOOK_NOTE} <Link href={"/instructor/ml?course=" + courseId}>Model evaluation</Link></p>}
       </Section>
       <Toolbar label="Performance filters">
@@ -171,18 +181,28 @@ function FacultyPerformance() {
 
       {error && <InlineError onRetry={reload}/>}
       {loading && !data && <RowSkeleton />}
-      {data && <><StatStrip label="Class progress statistics" items={[
-        { label: "Enrolled", value: data.summary.active_learners },
-        { label: activityId ? "Selected activity average" : metrics.latest_activity_average.label,
-          value: data.summary.average_score == null ? "—" : data.summary.average_score + "%", note: data.summary.latest_activity_title ?? "No graded attempts yet" },
-        { label: metrics.activities_passed.label, value: data.summary.average_completion_percent == null ? "—" : data.summary.average_completion_percent + "%", note: "avg of " + data.summary.published_activities + " published activities" },
-        { label: metrics.not_started.label, value: data.summary.need_follow_up },
-      ]}/><MeasureDefinitions names={["activities_passed","latest_activity_average","not_started","inactive_7d"]}>
+      {data && <><div className="ws-stat-grid instructor-summary" aria-label="Class progress statistics" role="group">
+        <MetricCard metric="not_started" value={data.summary.need_follow_up}
+          sentence={notStartedSentence(data.summary.need_follow_up, data.summary.active_learners)}
+          change={weekChange(data.summary.need_follow_up, data.summary.last_week?.need_follow_up)}>
+          {data.summary.need_follow_up && !notStarted ? <button type="button" className="text-button insight-practice"
+            onClick={() => updateQuery({ notStarted: "1", inactive: null })}>Show them →</button> : null}
+        </MetricCard>
+        <MetricCard metric="activities_passed" value={data.summary.average_completion_percent == null ? "—" : data.summary.average_completion_percent + "%"}
+          sentence={data.summary.average_completion_percent == null ? "No learner has passed an activity yet."
+            : classPassedSentence(data.summary.average_completion_percent, data.summary.published_activities)} />
+        <MetricCard metric="latest_activity_average" value={data.summary.average_score == null ? "—" : data.summary.average_score + "%"}
+          sentence={data.summary.average_score == null ? "No graded attempts yet on the latest activity."
+            : `Learners' latest scores on ${data.summary.latest_activity_title ?? "the latest activity"} average ${data.summary.average_score}%.`} />
+        <MetricCard metric="enrolled" value={data.summary.active_learners}
+          sentence={`${data.summary.active_learners} ${data.summary.active_learners === 1 ? "learner is" : "learners are"} enrolled in this course.`} />
+      </div><MeasureDefinitions names={["activities_passed","latest_activity_average","not_started","inactive_7d"]}>
         {available ? <li><strong>Outlook</strong> · {OUTLOOK_NOTE}</li> : null}
       </MeasureDefinitions>
       {data.summary.as_of && <UpdatedAt at={data.summary.as_of}/>}</>}
       {!loading && data && !rows.length && <InlineEmpty>{hasFilters ? "No learners match these filters" : "No students enrolled yet"} {hasFilters && <Button onClick={clear}>Clear filters</Button>}</InlineEmpty>}
       <div id="instructor-roster">
+      {rows.length > 0 && available ? <OutlookLegend /> : null}
       {rows.length > 0 ? (
         <div className="ws-table-wrap">
           <table className="ws-table analysis-table roster-table">
@@ -206,7 +226,7 @@ function FacultyPerformance() {
                       displayName={row.display_name}
                       pseudonym={row.pseudonym}
                       username={row.username}
-                      meta={row.enrolled_language.toUpperCase()}
+                      meta={languageList(row.workshop_languages) || "No workshop yet"}
                     />
                   </td>
                   <td data-label={metrics.activities_passed.label}>
@@ -217,7 +237,9 @@ function FacultyPerformance() {
                     {row.latest_score === null ? "—" : `${row.latest_score}%`}
                     <span className="ws-row-meta">{row.latest_at ? formatDateTime(row.latest_at) : "No attempts"}</span>
                   </td>
-                  {available && <td data-label="Outlook">{forecast ? <><StatusChip state="ready" label={forecast.label} tone={forecastTone(forecast.label)}/><span className="ws-row-meta">{Math.round(forecast.probability*100)}% estimated chance of passing</span></> : "Unavailable"}</td>}
+                  {available && <td data-label="Outlook">{forecast ? <><StatusChip state="ready" label={forecast.label} tone={forecastTone(forecast.label)}/>
+                    <MetricInfo label={"Outlook for " + (row.display_name || row.username || row.pseudonym)}
+                      text={`Estimated chance of passing ${forecast.target_activity}: ${Math.round(forecast.probability * 100)}%. Advisory only.`} /><span className="ws-row-meta">{Math.round(forecast.probability*100)}% estimated chance of passing</span></> : "Unavailable"}</td>}
                   <td data-label="Action">
                     <Button variant="outline" data-tooltip="View this learner's attempt history" onClick={() => void openStudent(row.student_id)}>
                       View history
@@ -276,9 +298,7 @@ function FacultyPerformance() {
           </div>
         ) : null}
         {forecastError && <Notice tone="error">{forecastError}</Notice>}
-        {learnerInsight && <><h3>Released exam results</h3>
-          {learnerInsight.history.some(e => e.kind === "exam") ? <ul>{learnerInsight.history.filter(e => e.kind === "exam").map((e,i) => <li key={i}>{e.title} · {e.score_percentage}% · {formatDateTime(e.at)}</li>)}</ul> : <p>No released exams in this period.</p>}
-          <LearnerForecast detail={learnerInsight}/></>}
+        {learnerInsight && <LearnerForecast detail={learnerInsight} />}
       </ConfirmDialog>
     </>
   );

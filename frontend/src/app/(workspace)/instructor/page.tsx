@@ -1,5 +1,7 @@
 "use client";
 
+import { activeSentence, classPassedSentence, notStartedSentence, weekChange } from "@/lib/takeaway";
+import { MetricCard } from "@/components/insights/metric-card";
 import { metrics } from "@/lib/insight-metrics";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -7,15 +9,17 @@ import { useState } from "react";
 import { MeasureDefinitions } from "@/components/insights/ui";
 import { AnnounceButton } from "@/components/instructor/course-announcements";
 import {
-  DataRow, InlineEmpty, InlineError, InstructorIcon, PageHeader, RowSkeleton, Section, StatSkeleton, StatStrip, StatusBadge,
+  DataRow, InlineEmpty, InlineError, InstructorIcon, PageHeader, RowSkeleton, Section, StatSkeleton, StatusBadge,
 } from "@/components/instructor/course-ui";
+import { ActivityRow } from "@/components/instructor/activity-identity";
+import { activityEditorHref } from "@/lib/instructor-activity";
 import type { GamificationInsightsData } from "@/components/instructor/gamification-insights";
 import { useToast } from "@/components/toast";
 import { useApi, useNow } from "@/components/workspace/ui";
 import { useWorkspace } from "@/components/workspace/workspace-provider";
 import { getErrorMessage } from "@/lib/api";
 import { caughtUp, dashboardHeading, recentActivity, sortAttention, upcomingActivities } from "@/lib/instructor-dashboard";
-import { queryString, retryMaterial, type ActivityList, type DraftList, type FacultyDashboard, type MaterialList, type QueueItem } from "@/lib/workspace";
+import { queryString, retryMaterial, type ActivityList, type FacultyDashboard, type MaterialList, type QueueItem } from "@/lib/workspace";
 
 function AttentionRow({ item, retry, busy }: { item: QueueItem; retry?: () => void; busy?: boolean }) {
   if (item.kind === "material") {
@@ -25,11 +29,6 @@ function AttentionRow({ item, retry, busy }: { item: QueueItem; retry?: () => vo
       description={failed ? "Search index couldn't be built. Your PDF is safe." : "No searchable text. Upload a text-based PDF."}
       action={failed && retry ? <button type="button" className="ic-button" disabled={busy} onClick={retry}>{busy ? "Retrying…" : "Retry"}</button>
         : <Link className="ic-button" href={failed ? item.href : item.href + "&replace=1"}>{failed ? "Open" : "Replace"}</Link>} />;
-  }
-  if (item.kind === "draft") {
-    return <DataRow title={item.title} href={item.href} status={<StatusBadge>Draft</StatusBadge>}
-      description={item.status === "Rejected" ? "This draft needs changes before you approve it." : item.detail}
-      action={<Link className="ic-button" href={item.href}>Review</Link>} />;
   }
   return <DataRow title={item.title} href={item.href}
     status={<StatusBadge>{item.kind === "activity" ? "Soon" : item.status}</StatusBadge>}
@@ -46,7 +45,6 @@ function Dashboard({ courseId }: { courseId: string }) {
   const scope = { course_id: courseId };
   const overview = useApi<FacultyDashboard>("/faculty/dashboard" + queryString(scope), true);
   const materials = useApi<MaterialList>("/faculty/materials" + queryString({ ...scope, status: "attention" }), true);
-  const drafts = useApi<DraftList>("/faculty/drafts" + queryString({ ...scope, status: "open" }), true);
   const insight = useApi<GamificationInsightsData>("/faculty/gamification-insights" + queryString(scope), true);
   const activities = useApi<ActivityList>("/faculty/activities" + queryString(scope), true);
 
@@ -56,19 +54,18 @@ function Dashboard({ courseId }: { courseId: string }) {
     status: item.state === "failed" ? "Failed" : "Needs review", severity: "bad", course: activeCourse, updated_at: item.created_at,
     href: courseHref("/instructor/materials" + queryString({ material: item.document_id })),
   }));
-  const draftItems: QueueItem[] = (drafts.data?.items ?? []).map((item) => ({
+  const activityById = new Map((activities.data?.items ?? []).map((item) => [item.activity_id, item]));
+  const draftItems: QueueItem[] = (activities.data?.items ?? []).filter((item) => item.state === "draft").map((item) => ({
     kind: "draft", id: item.activity_id, title: item.title || item.topic_concept,
-    detail: item.material || item.citation_count ? "AI draft. Students can't see it until you approve." : "Draft. Students can't see it until you approve.",
-    status: item.draft_state === "rejected" ? "Rejected" : "Draft", severity: "wait", course: item.course, updated_at: item.updated_at,
-    href: courseHref("/instructor/review/" + item.activity_id),
+    detail: "", status: "Draft", severity: "wait", course: item.course, updated_at: item.created_at,
+    href: activityEditorHref(item.activity_id, courseId),
   }));
   const queue = sortAttention([...materialItems, ...draftItems, ...extras]);
   const canRetry = new Set(materials.data?.items.filter((item) => item.can_retry).map((item) => item.document_id));
-  const haveQueue = Boolean(overview.data && materials.data && drafts.data);
-  const queueError = overview.error || materials.error || drafts.error;
-  const queueTotal = haveQueue ? (materials.data?.total ?? 0) + (drafts.data?.total ?? 0) + extras.length : null;
+  const haveQueue = Boolean(overview.data && materials.data && activities.data);
+  const queueError = overview.error || materials.error || activities.error;
+  const queueTotal = haveQueue ? (materials.data?.total ?? 0) + draftItems.length + extras.length : null;
   const { title, subtitle } = dashboardHeading(now, queueTotal);
-  const newActivity = courseHref("/instructor/activities?create=1");
   const upcoming = upcomingActivities(activities.data?.items ?? [], now);
   const inactive = overview.data?.class_snapshot.inactive_7d ?? 0;
   const notStarted = overview.data?.class_snapshot.need_follow_up ?? 0;
@@ -77,7 +74,7 @@ function Dashboard({ courseId }: { courseId: string }) {
 
   function loadQueue() {
     overview.reload();
-    drafts.reload();
+    activities.reload();
     materials.reload();
   }
 
@@ -97,18 +94,26 @@ function Dashboard({ courseId }: { courseId: string }) {
   }
 
   return <>
-    <PageHeader title={title} subtitle={subtitle} actions={<>
+    <PageHeader title={title} subtitle={subtitle} actions={
       <AnnounceButton courseId={courseId} manageHref={courseHref("/instructor/announcements")} />
-      <Link className="ic-button ic-primary" href={newActivity}><InstructorIcon name="plus" />New activity</Link>
-    </>} />
+    } />
     {overview.error ? <InlineError onRetry={overview.reload} /> : overview.data ? (
-      <StatStrip items={[
-        { label: "Enrolled", value: overview.data.counts.active_learners, note: "In this course" },
-        { label: metrics.active_7d.label, value: overview.data.class_snapshot.active_7d, note: "of " + overview.data.counts.active_learners + " enrolled" },
-        { label: metrics.activities_passed.label, value: overview.data.counts.class_progress_percent + "%",
-          note: "avg of " + overview.data.class_snapshot.published_activities + (overview.data.class_snapshot.published_activities === 1 ? " published activity" : " published activities") },
-        { label: "Submissions, 7 days", value: overview.data.class_snapshot.attempts_7d, note: "Attempts on published activities" },
-      ]} />
+      <div className="ws-stat-grid instructor-summary">
+        <MetricCard metric="not_started" value={notStarted}
+          sentence={notStartedSentence(notStarted, overview.data.counts.active_learners)}
+          change={weekChange(notStarted, overview.data.class_snapshot.last_week?.need_follow_up)}>
+          {notStarted ? <Link className="insight-practice" href={courseHref("/instructor/performance?notStarted=1#instructor-roster")}>Show them →</Link> : null}
+        </MetricCard>
+        <MetricCard metric="active_7d" value={overview.data.class_snapshot.active_7d}
+          sentence={activeSentence(overview.data.class_snapshot.active_7d, overview.data.counts.active_learners)}
+          change={weekChange(overview.data.class_snapshot.active_7d, overview.data.class_snapshot.last_week?.active_7d)}>
+          {inactive ? <Link className="insight-practice" href={courseHref("/instructor/performance?inactive=1#instructor-roster")}>Show the {inactive} inactive →</Link> : null}
+        </MetricCard>
+        <MetricCard metric="activities_passed" value={overview.data.counts.class_progress_percent + "%"}
+          sentence={classPassedSentence(overview.data.counts.class_progress_percent, overview.data.class_snapshot.published_activities)} />
+        <MetricCard metric="submissions_7d" value={overview.data.class_snapshot.attempts_7d}
+          sentence={`Learners submitted ${overview.data.class_snapshot.attempts_7d} practice ${overview.data.class_snapshot.attempts_7d === 1 ? "attempt" : "attempts"} in the last 7 days.`} />
+      </div>
     ) : <StatSkeleton />}
     {overview.data ? <MeasureDefinitions names={["active_7d", "activities_passed", "stuck"]} /> : null}
 
@@ -116,8 +121,11 @@ function Dashboard({ courseId }: { courseId: string }) {
       <Section title="Needs your attention" id="instructor-attention" className="ic-area-attention"
         action={queueTotal && queueTotal > 5 ? <Link href={courseHref(showAll ? "/instructor#instructor-attention" : "/instructor?attention=all#instructor-attention")}>{showAll ? "Show fewer" : "View all"}</Link> : null}>
         {queueError ? <InlineError onRetry={loadQueue} /> : !haveQueue ? <RowSkeleton /> : queue.length ? (
-          <ul className="ic-list">{(showAll ? queue : queue.slice(0, 5)).map((item) => <AttentionRow key={item.kind + "-" + item.id} item={item}
-            retry={canRetry.has(item.id) ? () => void retry(item.id) : undefined} busy={retryId !== null} />)}</ul>
+          <ul className="ic-list">{(showAll ? queue : queue.slice(0, 5)).map((item) => {
+            const activity = item.kind === "material" ? undefined : activityById.get(item.id);
+            return activity ? <ActivityRow key={item.id} activity={activity} /> : <AttentionRow key={item.kind + "-" + item.id} item={item}
+              retry={canRetry.has(item.id) ? () => void retry(item.id) : undefined} busy={retryId !== null} />;
+          })}</ul>
         ) : <InlineEmpty>{caughtUp}.</InlineEmpty>}
       </Section>
       <aside className="ic-area-rail">
@@ -140,9 +148,11 @@ function Dashboard({ courseId }: { courseId: string }) {
         </Section>
         <Section title="Coming up" id="instructor-upcoming">
           {activities.error ? <InlineError onRetry={activities.reload} /> : !activities.data ? <RowSkeleton /> : upcoming.length ? (
-            <ul className="ic-list">{upcoming.map((item) => <DataRow key={item.id} title={item.title} description={item.detail}
-              href={courseHref("/instructor/activities/" + item.id)} lead={<InstructorIcon name="calendar" />} chevron />)}</ul>
-          ) : <InlineEmpty>Nothing opens in the next 14 days. <Link href={newActivity}>Schedule an activity</Link></InlineEmpty>}
+            <ul className="ic-list">{upcoming.map((item) => {
+              const activity = activityById.get(item.id);
+              return activity ? <ActivityRow key={item.id} activity={activity} /> : null;
+            })}</ul>
+          ) : <InlineEmpty>Nothing opens in the next 14 days. <Link href={courseHref("/instructor/activities")}>View activities</Link></InlineEmpty>}
         </Section>
       </aside>
       <Section title="Recent activity" id="instructor-recent" className="ic-area-recent">

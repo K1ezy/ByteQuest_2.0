@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Literal, Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, aliased
 
+from app.api.workshops import workshop_report_scope
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.entities import (
@@ -26,16 +29,13 @@ from app.models.entities import (
     Profile,
     ReviewState,
 )
-from app.services.attempt_visibility import learner_visible_attempt_clause
+from app.services.attempt_visibility import activity_has_opened, learner_visible_attempt_clause
 from app.services.course_access import (
     require_course_instructor,
     resolve_workspace_course,
 )
 from app.services.ml_predictor.consent import consented_student_ids
-from app.services.ml_predictor.exam_history import (
-    course_exam_ids,
-    released_exam_history,
-)
+from app.services.ml_predictor.demo_predictions import local_demo_predictions
 from app.services.ml_predictor.thresholds import (
     ADVANCE_PROBABILITY,
     DECISION_THRESHOLD,
@@ -100,11 +100,18 @@ def _forecast(prediction: MLPrediction | None, target: LearningActivity | None) 
     }
 
 
-def _trend(events: list[dict]) -> list[dict]:
+def _trend(events: list[dict], *, first_tries_only: bool = False, scale: str = "daily") -> list[dict]:
+    """Average scores per day, or per Monday-starting week, by activity type.
+
+    The class trend uses first tries only, so retries of one hard activity can't swing it (spec #15).
+    """
     daily: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for event in events:
-        if event["at"]:
-            daily[event["at"][:10]][event["kind"]].append(event["score_percentage"])
+        if not event["at"] or (first_tries_only and not event.get("first_try")):
+            continue
+        day = date.fromisoformat(event["at"][:10])
+        bucket = day - timedelta(days=day.weekday()) if scale == "weekly" else day
+        daily[bucket.isoformat()][event["kind"]].append(event["score_percentage"])
     return [
         {
             "date": day,
@@ -136,6 +143,7 @@ def _snapshot(
     period: str,
     *,
     only_student: uuid.UUID | None = None,
+    scale: str = "weekly",
 ) -> dict:
     """Build course rows, or one enrolled learner's full detail.
 
@@ -187,6 +195,7 @@ def _snapshot(
                 "score_percentage": round(float(attempt.score_percentage), 1),
                 "at": iso(attempt.created_at),
                 "activity_id": str(activity.id),
+                "first_try": attempt.attempt_number == 1,
             }
         )
         course_history[(attempt.student_id, activity.language)].add(activity.id)
@@ -230,23 +239,12 @@ def _snapshot(
     ready = readiness["forecasts_available"]
     active_version = readiness["active_model_version"]
     required_history = get_setting_int(db, "prediction_min_history", 3)
-    eligible_exam_ids = course_exam_ids(db, course.id) if students else set()
 
     rows: list[dict] = []
     details: dict[uuid.UUID, dict] = {}
     all_events: list[dict] = []
     for student in students:
         full_history = list(by_student[student.id])
-        for exam in released_exam_history(db, student.id, course.id, exam_ids=eligible_exam_ids):
-            full_history.append(
-                {
-                    "kind": "exam",
-                    "title": exam["title"],
-                    "score_percentage": exam["score_percentage"],
-                    "at": iso(exam["created_at"]),
-                    "exam_attempt_id": exam["exam_attempt_id"],
-                }
-            )
         full_history.sort(
             key=lambda item: (
                 item["at"] or "",
@@ -266,7 +264,7 @@ def _snapshot(
                 for activity in activities
                 if activity.id not in successful[student.id]
                 and activity.activity_type == ActivityKind.challenge
-                and activity.language == student.enrolled_language
+                and activity_has_opened(activity)  # same rule next_course_activity applies
             ),
             None,
         )
@@ -389,7 +387,8 @@ def _snapshot(
                 else None
             ),
         },
-        "trend": _trend(all_events),
+        "trend": _trend(all_events, first_tries_only=True, scale=scale),
+        "trend_scale": scale,
         "thresholds": {
             "support_below": REMEDIAL_PROBABILITY,
             "likely_at_or_above": ADVANCE_PROBABILITY,
@@ -411,8 +410,9 @@ def dashboard(
     db: Annotated[Session, Depends(get_db)],
     course_id: uuid.UUID | None = None,
     period: str = "all",
+    scale: Literal["weekly", "daily"] = "weekly",
 ):
-    result = _snapshot(db, request, user, course_id, period)
+    result = _snapshot(db, request, user, course_id, period, scale=scale)
     result.pop("details")
     return result
 
@@ -428,6 +428,84 @@ def student_detail(
 ):
     result = _snapshot(db, request, user, course_id, period, only_student=student_id)
     return result["details"][student_id]
+
+
+@router.get("/predictions")
+def assignment_predictions(
+    request: Request,
+    user: Annotated[Profile, Depends(_faculty)],
+    db: Annotated[Session, Depends(get_db)],
+    course_id: uuid.UUID | None = None,
+    student_id: uuid.UUID | None = None,
+    from_date: date | None = None,
+    through_date: date | None = None,
+    workshop_id: uuid.UUID | None = None,
+):
+    if workshop_id is not None:
+        if course_id is not None:
+            raise HTTPException(422, "Choose either a course or a Workshop.")
+        students, activity_ids = workshop_report_scope(db, workshop_id, user)
+        target_scope = LearningActivity.id.in_(activity_ids)
+    else:
+        course = resolve_workspace_course(db, user, course_id, allow_admin=False)
+        students = enrolled_students(db, course.id)
+        target_scope = LearningActivity.course_id == course.id
+    if student_id is not None and not any(student.id == student_id for student in students):
+        raise HTTPException(404, "Student is not in the selected Workshop." if workshop_id else
+                            "Student is not actively enrolled in this course.")
+    if from_date and through_date and through_date < from_date:
+        raise HTTPException(422, "The end date must be on or after the start date.")
+    response = {
+        "workshop_id": workshop_id,
+        "readiness": forecast_readiness(request),
+        "selected_model": getattr(request.app.state, "selected_model", None),
+        "decision_threshold": DECISION_THRESHOLD,
+        "students": [{"id": str(student.id), "school_id": student.school_id or student.pseudonym_id,
+                      "name": student.display_name or student.username} for student in students],
+    }
+    if workshop_id is not None and settings.ML_DEMO_SNAPSHOTS_FILE is not None:
+        demo = local_demo_predictions(workshop_id, students, db.query(LearningActivity).filter(target_scope).all(),
+                                      student_id=student_id, from_date=from_date, through_date=through_date)
+        if demo is not None:
+            return {**response, **demo}
+    consented = consented_student_ids(db, [student.id for student in students if student.account_status == "active"])
+    historical_activity = aliased(LearningActivity)
+    prior_completed = db.query(func.count(func.distinct(ActivityAttempt.activity_id))).join(
+        historical_activity, historical_activity.id == ActivityAttempt.activity_id,
+    ).filter(
+        historical_activity.course_id == LearningActivity.course_id, historical_activity.language == LearningActivity.language,
+        ActivityAttempt.student_id == MLPrediction.student_id, ActivityAttempt.is_successful.is_(True),
+        ActivityAttempt.exam_attempt_id.is_(None), ActivityAttempt.created_at < MLPrediction.assigned_at,
+    ).correlate(MLPrediction, LearningActivity).scalar_subquery()
+    query = db.query(MLPrediction, LearningActivity, Profile, prior_completed).join(
+        LearningActivity, LearningActivity.id == MLPrediction.target_activity_id,
+    ).join(Profile, Profile.id == MLPrediction.student_id).filter(
+        target_scope, MLPrediction.student_id.in_(consented),
+        MLPrediction.assigned_at.is_not(None), MLPrediction.selected_model.in_(SELECTABLE_MODELS),
+    )
+    manila = timezone(timedelta(hours=8))
+    if student_id is not None:
+        query = query.filter(MLPrediction.student_id == student_id)
+    if from_date:
+        query = query.filter(MLPrediction.assigned_at >= datetime.combine(from_date, time.min, manila))
+    if through_date:
+        query = query.filter(MLPrediction.assigned_at <= datetime.combine(through_date, time.max, manila))
+    rows = query.order_by(MLPrediction.assigned_at.desc(), MLPrediction.id).all() if consented else []
+    return {
+        **response,
+        "rows": [{
+            "snapshot_id": str(prediction.id), "assigned_at": iso(prediction.assigned_at),
+            "school_id": student.school_id or student.pseudonym_id,
+            "student_name": student.display_name or student.username,
+            "task": activity.title or activity.topic_concept, "prior_completed": completed,
+            "prob_lr": prediction.logreg_prob, "label_lr": prediction.logreg_pred,
+            "prob_rf": prediction.rf_prob, "label_rf": prediction.rf_pred,
+            "advisory_band": prediction.recommended_action or recommended_action(
+                prediction.logreg_prob if prediction.selected_model == "logreg" else prediction.rf_prob),
+            "model_version": prediction.model_version, "selected_model": prediction.selected_model,
+            "features": prediction.features_snapshot_json,
+        } for prediction, activity, student, completed in rows],
+    }
 
 
 def _accuracy(rows: list[MLPrediction], field: str) -> dict:

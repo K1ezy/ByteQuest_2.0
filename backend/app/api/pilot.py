@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -23,14 +23,14 @@ from app.services.ai_rag.error_explainer import explain_code_error
 from app.services.ai_rag.retrieval import passages_block, tutoring_document_ids, tutoring_passages, validate_tutor_citations
 from app.services.ai_rag.solution_guard import WITHHELD_HINT, reveals_solution
 from app.services.ai_rag.gemini_client import GEMINI_DISABLED
-from app.services.gamification.sequencer import determine_track_recommendation
+from app.services.gamification.progression import quest_completion
+from app.services.gamification.sequencer import determine_recommendation
 from app.services.course_access import active_membership_course_ids, may_manage_instructional_content
 from app.services.attempt_visibility import (
     activity_is_closed,
     learner_visible_attempt_clause,
     student_visible_activity_clause,
 )
-from app.api.exams import next_due_exam, require_practice_help_available
 
 router = APIRouter(prefix="/api/v1/pilot", tags=["Classroom Pilot"])
 
@@ -45,11 +45,10 @@ def challenge(db: Session, activity_id: uuid.UUID, user: Profile) -> LearningAct
         LearningActivity.id == activity_id,
         LearningActivity.activity_type == ActivityKind.challenge,
         LearningActivity.review_status == ReviewState.published,
-        LearningActivity.language == user.enrolled_language,
         student_visible_activity_clause(user.id),
     ).first()
     if activity is None:
-        raise HTTPException(404, "Published challenge not found on your track.")
+        raise HTTPException(404, "Published challenge not found in your Workshops.")
     return activity
 
 
@@ -90,26 +89,12 @@ def student_announcements(user: Profile = Depends(get_current_user), db: Session
 @router.get("/dashboard")
 def dashboard(user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
     student_only(user)
-    recommendation = determine_track_recommendation(db, user)
+    recommendation = determine_recommendation(db, user)
     target = db.get(LearningActivity, recommendation["target_activity_id"]) if recommendation["target_activity_id"] else None
-    completed = db.query(func.count(func.distinct(ActivityAttempt.activity_id))).join(
-        LearningActivity, LearningActivity.id == ActivityAttempt.activity_id
-    ).filter(
-        ActivityAttempt.student_id == user.id, ActivityAttempt.is_successful.is_(True),
-        learner_visible_attempt_clause(),
-        LearningActivity.language == user.enrolled_language,
-        LearningActivity.review_status == ReviewState.published,
-        student_visible_activity_clause(user.id),
-    ).scalar() or 0
-    total = db.query(func.count(LearningActivity.id)).filter(
-        LearningActivity.language == user.enrolled_language,
-        LearningActivity.review_status == ReviewState.published,
-        student_visible_activity_clause(user.id),
-    ).scalar() or 0
+    completed, total = quest_completion(db, user)
     pending = db.query(SubmissionJob).filter(
         SubmissionJob.student_id == user.id, SubmissionJob.status.in_(["queued", "running"])
     ).order_by(SubmissionJob.created_at.desc()).first()
-    due_exam = next_due_exam(db, user.id, _utcnow())
     notices = db.query(NotificationOutbox).filter(
         NotificationOutbox.recipient_id == user.id,
         NotificationOutbox.next_attempt_at <= datetime.now(timezone.utc),
@@ -120,7 +105,7 @@ def dashboard(user: Profile = Depends(get_current_user), db: Session = Depends(g
                           "kind": target.activity_type.value} if target else None,
         "completed": completed, "total": total, "xp": user.xp_points, "level": user.current_level,
         "pending_job_id": str(pending.id) if pending else None,
-        "due_exam": due_exam,
+        "due_exam": None,
         "notices": [{"id": str(n.id), "subject": n.subject, "body": n.body} for n in notices],
     }
 
@@ -205,7 +190,6 @@ def _expired_hint_reservation(now: datetime):
 @router.get("/activities/{activity_id}/hints")
 def hint_status(activity_id: uuid.UUID, user: Profile = Depends(get_current_user), db: Session = Depends(get_db)):
     student_only(user)
-    require_practice_help_available(db, user.id)
     challenge(db, activity_id, user)
     reviewed = db.query(ChallengeHint).filter(ChallengeHint.activity_id == activity_id).order_by(ChallengeHint.slot).all()
     uses = _hint_uses(db, user.id, activity_id).filter(~_expired_hint_reservation(_utcnow())).order_by(HintUse.created_at).all()
@@ -248,7 +232,6 @@ def reveal_hint(activity_id: uuid.UUID, body: RevealHint, user: Profile = Depend
     activity = challenge(db, activity_id, user)
     student_id = user.id
     db.query(Profile).filter(Profile.id == student_id).with_for_update().one()
-    require_practice_help_available(db, student_id)
     query = _hint_uses(db, student_id, activity_id)
     query.filter(_expired_hint_reservation(_utcnow())).delete()
     uses = query.all()
@@ -309,7 +292,6 @@ def reveal_hint(activity_id: uuid.UUID, body: RevealHint, user: Profile = Depend
         student_only(student)
         if student.account_status != "active":
             raise HTTPException(403, "Student access required.")
-        require_practice_help_available(db, student_id)
         activity = challenge(db, activity_id, student)
         if passages and not set(documents).issubset(tutoring_document_ids(db, student_id, "student", activity)):
             raise HTTPException(409, "Available course material changed. Retry this hint.")
@@ -317,7 +299,7 @@ def reveal_hint(activity_id: uuid.UUID, body: RevealHint, user: Profile = Depend
         now = _utcnow()
         if current is None or current.body != HINT_PENDING_BODY or current.created_at <= now - HINT_RESERVATION_TIME:
             raise HTTPException(409, "Hint generation expired. Retry this hint.")
-        hint_text, _ = validate_tutor_citations(explanation.hints[0], passages)
+        hint_text, _ = validate_tutor_citations(explanation.hint, passages)
         if reveals_solution(hint_text, activity.reference_solution_code, activity.starter_code, failed_sample=source):
             hint_text = WITHHELD_HINT
         result = hint_text[:2000]

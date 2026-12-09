@@ -102,7 +102,7 @@ export function ChatShell() {
   const panelId = useId();
   const launcherRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef<HTMLButtonElement>(null);
-  const visible = signedIn === true && !belongsTo(pathname, "/chat") && !belongsTo(pathname, "/exams");
+  const visible = signedIn === true && !belongsTo(pathname, "/chat");
 
   useEffect(() => {
     if (!visible) return;

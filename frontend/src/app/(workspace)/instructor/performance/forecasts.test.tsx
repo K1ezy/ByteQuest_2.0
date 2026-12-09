@@ -73,6 +73,7 @@ function dashboard(overrides: Record<string, unknown> = {}) {
   return {
     course: { id: "coursealpha", code: "CS1", title: "Python", status: "active" },
     period: "all",
+    trend_scale: "weekly",
     aggregation_timezone: "UTC",
     readiness: { status: "ready", forecasts_available: true, active_model_version: "v2.0.0" },
     summary: {
@@ -108,11 +109,11 @@ function detail(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function useApiReturning(data = dashboard(), error = "") {
+function useApiReturning(data = dashboard(), error = "", summary: Record<string, unknown> = {}) {
   mocks.useApi.mockImplementation((path:string) => ({
     loading:false, error,reload:vi.fn(),data:path.includes("/faculty/ml?") ? data : {
-      summary:{active_learners:data.students.length,published_activities:2,average_score:80,need_follow_up:0,average_completion_percent:50},
-      activities:[],students:data.students.map(r => ({...r,pseudonym:r.student_id,enrolled_language:"python",attempt_count:1,completed_count:1,total_activities:2}))
+      summary:{active_learners:data.students.length,published_activities:2,average_score:80,need_follow_up:0,average_completion_percent:50,...summary},
+      activities:[],students:data.students.map(r => ({...r,pseudonym:r.student_id,workshop_languages:["python"],attempt_count:1,completed_count:1,total_activities:2}))
     }
   }));
 }
@@ -151,8 +152,8 @@ it("labels the average as activity history and states the aggregation timezone",
   useApiReturning(dashboard());
   render(<Page />);
   expect(screen.getAllByText("Latest activity average").length).toBeGreaterThan(0);
-  expect(screen.getByText(/daily averages in UTC/)).toBeTruthy();
-  expect(screen.getByText(/Repeated attempts count as separate recorded results/)).toBeTruthy();
+  expect(screen.getByText(/First-try averages per week in UTC/)).toBeTruthy();
+  expect(screen.getByText(/faded points have fewer than 5 results/)).toBeTruthy();
 });
 
 it("shows an empty enrollment state", () => {
@@ -221,7 +222,7 @@ it("opens a learner drawer with evidence, advisory wording and forecast history"
   expect(mocks.apiRequest).toHaveBeenCalledWith(
     expect.stringContaining("/faculty/ml/students/studentalpha?course_id=coursealpha&period=all"),
   );
-  expect(within(drawer).getByText(/Midterm/)).toBeTruthy();
+  expect(within(drawer).queryByText(/Midterm/)).toBeNull();
   expect(within(drawer).getByText(/Random forest/)).toBeTruthy();
   expect(within(drawer).getByText("Pass")).toBeTruthy();
   expect(within(drawer).getByText(/grades, rewards and access are unchanged/)).toBeTruthy();
@@ -325,7 +326,7 @@ it("keeps the period in the URL and requests it from the API", () => {
   useApiReturning(dashboard({ period: "30d" }));
   render(<Page />);
   expect(mocks.useApi).toHaveBeenCalledWith(
-    "/faculty/ml?course_id=coursealpha&period=30d", true,
+    "/faculty/ml?course_id=coursealpha&period=30d&scale=weekly", true,
   );
   fireEvent.change(screen.getByLabelText("Historical period"), { target: { value: "7d" } });
   expect(mocks.replace).toHaveBeenCalledWith(
@@ -340,4 +341,46 @@ it("says the period never changes forecast eligibility", () => {
   expect(
     screen.getByText(/never changes model inputs, the next activity, or whether a forecast is available/),
   ).toBeTruthy();
+});
+
+it("leads each class number with a sentence, its total, the change since last week and a filter link", () => {
+  useApiReturning(dashboard(), "", { active_learners: 21, need_follow_up: 4, last_week: { need_follow_up: 7, active_7d: 12 } });
+  render(<Page />);
+  const card = screen.getByRole("region", { name: "Not started" });
+  expect(card.firstElementChild?.textContent).toBe("4 of 21 learners haven't started.");
+  expect(card.textContent).toContain("↓ 3 fewer since last week");
+  fireEvent.click(within(card).getByRole("button", { name: "Show them →" }));
+  expect(mocks.replace).toHaveBeenCalledWith(expect.stringContaining("notStarted=1"), expect.anything());
+  expect(screen.getByRole("region", { name: "Activities passed" }).firstElementChild?.textContent)
+    .toBe("On average, learners have passed 50% of the 2 published activities.");
+});
+
+it("shows the class first-try trend weekly by default, with a takeaway and a daily switch", () => {
+  const week = (date: string, challenge: number, n: number) => ({ date, quiz: null, challenge, exam: null, quiz_count: 0, challenge_count: n, exam_count: 0 });
+  useApiReturning(dashboard({ trend_scale: "weekly", trend: [
+    week("2026-10-26", 50, 9), week("2026-11-02", 52, 8), week("2026-11-09", 90, 2),
+    week("2026-11-16", 61, 7), week("2026-11-23", 66, 9), week("2026-11-30", 70, 8)] }));
+  render(<Page />);
+  // The 2-result week is left out of the takeaway: 50, 52, 61, 66, 70 is a rise.
+  expect(screen.getByRole("heading", { name: /^First-try challenge scores are rising/ })).toBeTruthy();
+  // It is faded, and the legend and table say why in words.
+  expect(screen.getByText("Faded points: fewer than 5 results")).toBeTruthy();
+  expect(screen.getAllByRole("cell", { hidden: true }).filter(cell => cell.textContent === "fewer than 5 results")).toHaveLength(1);
+  const scale = screen.getByRole("group", { name: "Time scale" });
+  expect(within(scale).getByRole("button", { name: "Weekly" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(within(scale).getByRole("button", { name: "Daily" }));
+  expect(mocks.useApi).toHaveBeenCalledWith(expect.stringContaining("scale=daily"), true);
+});
+
+it("explains the Outlook bands above the column and each learner's badge on demand", () => {
+  const low = { ...forecast, probability: 0.38, label: "May need support" };
+  useApiReturning(dashboard({ students: [student({ forecast: low })] }));
+  render(<Page />);
+  const legend = screen.getByText(/Advisory only: grades and progress follow the configured rules\./).closest("p")!;
+  expect(legend.textContent).toContain("Likely to pass · 60% or higher");
+  expect(legend.textContent).toContain("Continue practicing · 40–60%");
+  expect(legend.textContent).toContain("May need support · below 40%");
+  const info = screen.getByRole("button", { name: "What does Outlook for Ada mean?" });
+  fireEvent.click(info);
+  expect(screen.getByRole("note").textContent).toBe(`Estimated chance of passing ${low.target_activity}: 38%. Advisory only.`);
 });

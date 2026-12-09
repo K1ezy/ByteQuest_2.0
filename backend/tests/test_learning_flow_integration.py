@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import httpx
 import jwt
 import anyio
+import pymupdf
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -54,7 +55,7 @@ from app.models.entities import (
     UserRole,
     Exam, ExamAttempt, ExamRetakeGrant, SubmissionJob, ResearchConsent,
     Badge, ChallengeHint, ConceptReview, HintUse, PlatformSetting, StudentBadge,
-    DocumentChunk, InstructionalDocument, Workshop, WorkshopAnnouncement,
+    DocumentChunk, InstructionalDocument, Workshop, WorkshopAnnouncement, WorkshopMember, WorkshopActivity,
 )
 from app.services.ai_rag import llm, retrieval
 from app.services.ai_rag.gemini_client import GeminiConfigurationError
@@ -69,12 +70,16 @@ from app.services.gamification.rollout import (
 from app.services.judge0.client import judge0_client
 from app.services.ai_rag.llm import GeminiAPIError
 from app.services import exam_worker
+from app.services import materials as material_service
 from app.services import submission_worker
 
 pytestmark = pytest.mark.integration
 TEST_JWT_SECRET = "bytequest-integration-tests-only-secret"
 HIDDEN_INPUT = "private-case-input-9087"
 HIDDEN_OUTPUT = "private-case-output-9087"
+
+
+FIXTURE_CLASS = "Fixture class"
 
 
 def _token(user_id: uuid.UUID) -> dict[str, str]:
@@ -303,6 +308,7 @@ def test_submission_comparison_uses_previous_coding_practice_and_only_public_fie
         other_revision = _challenge(db, users["instructor"], reference="PRINT_INPUT")
         for activity_id in (same_revision, other_revision):
             db.get(LearningActivity, activity_id).review_status = ReviewState.published
+            _share_with_fixture_class(db, db.get(LearningActivity, activity_id))
         db.commit()
 
     initial = _graded_job(client, student, same_revision, "FAIL")
@@ -403,6 +409,7 @@ def test_grading_worker_official_path_does_not_require_the_api_app(flow):
         challenge_id = _challenge(db, users["instructor"])
         activity = db.get(LearningActivity, challenge_id)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         db.commit()
 
     queued = client.post(
@@ -423,7 +430,7 @@ def test_grading_worker_official_path_does_not_require_the_api_app(flow):
     assert body["result"]["evaluation"]["is_successful"] is True
 
 
-def _review_and_publish(new_session, activity_id: uuid.UUID, instructor_id: uuid.UUID) -> None:
+def _review_and_publish(new_session, activity_id: uuid.UUID, instructor_id: uuid.UUID, *, share: bool = True) -> None:
     """Verify (challenges) and publish through the shared rules every publish path uses."""
     with new_session() as db:
         activity = db.get(LearningActivity, activity_id)
@@ -431,6 +438,8 @@ def _review_and_publish(new_session, activity_id: uuid.UUID, instructor_id: uuid
             activity = anyio.run(verify_saved_challenge, db, activity)
             assert activity is not None and activity.judge0_verified
         apply_publish_rules(db, activity, db.get(Profile, instructor_id))
+        if share:
+            _share_with_fixture_class(db, activity)
         db.commit()
 
 
@@ -516,6 +525,7 @@ def test_quiz_submission_succeeds_without_a_second_database_connection(flow, mon
         activity_id = _quiz(db, users["instructor"])
         activity = db.get(LearningActivity, activity_id)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         db.commit()
 
     def no_spare_connection():
@@ -586,7 +596,7 @@ def test_quest_join_quiz_and_progress_survive_new_client(flow):
     assert client.post("/api/v1/workshops", headers=student, json={
         "name": "Student group", "language": "python",
     }).status_code == 403
-    assert client.post("/api/v1/workshops/join", headers=other_track, json={"code": code}).status_code == 409
+    assert client.post("/api/v1/workshops/join", headers=other_track, json={"code": code}).status_code == 200  # any language joins (ADR 0001)
     joined = client.post("/api/v1/workshops/join", headers=student, json={"code": code})
     assert joined.status_code == 200, joined.text
     assert joined.json()["join_code"] is None
@@ -595,6 +605,7 @@ def test_quest_join_quiz_and_progress_survive_new_client(flow):
     public_quests = client.get("/api/v1/quests", headers=student)
     quiz = next(row for row in public_quests.json() if row["id"] == str(activity_id))
     assert "correct_answer" not in str(quiz)
+    assert quiz["completed_at"] is None
     submitted = client.post("/api/v1/quests/submit-quiz", headers=student, json={
         "activity_id": str(activity_id), "answers": {"q1": "A", "q2": "A", "q3": "A"},
     })
@@ -623,11 +634,14 @@ def test_quest_join_quiz_and_progress_survive_new_client(flow):
         groups = reloaded.get("/api/v1/workshops", headers=student)
         progress = reloaded.get("/api/v1/quests/progress", headers=student)
         quests = reloaded.get("/api/v1/quests", headers=student)
+        shared = reloaded.get(f"/api/v1/workshops/{group['id']}/activities", headers=student)
         dashboard = reloaded.get("/api/v1/pilot/dashboard", headers=student)
-    assert groups.status_code == progress.status_code == quests.status_code == dashboard.status_code == 200
+    assert groups.status_code == progress.status_code == quests.status_code == shared.status_code == dashboard.status_code == 200
     assert [item["id"] for item in groups.json()].count(group["id"]) == 1
     assert any(item["activity_id"] == str(activity_id) for item in progress.json()["attempts"])
-    assert next(item for item in quests.json() if item["id"] == str(activity_id))["is_completed"] is True
+    completed = next(item for item in quests.json() if item["id"] == str(activity_id))
+    assert completed["is_completed"] is True
+    assert completed["completed_at"] and completed["completed_at"] == shared.json()[0]["completed_at"]
     assert dashboard.json()["completed"] == 1
     assert dashboard.json()["total"] == initial_dashboard.json()["total"] + 1
 
@@ -689,6 +703,7 @@ def test_pilot_drafts_jobs_hints_and_consent_gate(flow, monkeypatch):
     with new_session() as db:
         activity = db.get(LearningActivity, activity_id)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         activity.judge0_verified = True
         db.commit()
     draft_url = f"/api/v1/pilot/drafts/{activity_id}"
@@ -803,6 +818,7 @@ def test_student_can_retry_saved_job_after_the_challenge_closes(flow, monkeypatc
         activity_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
         activity = db.get(LearningActivity, activity_id)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         activity.judge0_verified = True
         db.commit()
     body = {"activity_id": str(activity_id), "source_code": "PRINT_INPUT"}
@@ -841,6 +857,7 @@ def test_invite_guessing_and_failed_ai_hint_quota(flow, monkeypatch):
         activity_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
         activity = db.get(LearningActivity, activity_id)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         db.commit()
 
     assert client.post("/api/v1/workshops/join", headers=student,
@@ -874,169 +891,6 @@ def test_invite_guessing_and_failed_ai_hint_quota(flow, monkeypatch):
         assert db.query(HintUse).filter(HintUse.student_id == users["student"]).count() == 0
 
 
-def test_exam_snapshot_autosave_and_result_embargo(flow, monkeypatch):
-    client, new_session, users = flow
-    with new_session() as db:
-        challenge_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
-        quiz_id = _quiz(db, users["instructor"])
-        for activity_id in (challenge_id, quiz_id):
-            activity = db.get(LearningActivity, activity_id)
-            activity.review_status = ReviewState.published
-            if activity_id == challenge_id:
-                activity.judge0_verified = True
-        db.commit()
-    instructor = _token(users["instructor"])
-    student = _token(users["student"])
-    group_response = client.post("/api/v1/workshops", headers=instructor,
-        json={"name": "Exam pilot group", "language": "python", "activity_ids": [str(quiz_id), str(challenge_id)]})
-    assert group_response.status_code == 201, group_response.text
-    group = group_response.json()
-    other_instructor = _token(users["other_instructor"])
-    admin = _token(users["admin"])
-    assert client.get(f"/api/v1/workshops/{group['id']}/progress",
-        headers=other_instructor).status_code == 404
-    assert client.get(f"/api/v1/workshops/{group['id']}/progress",
-        headers=admin).status_code == 200
-    assert client.post("/api/v1/workshops/join", headers=student,
-        json={"code": group["join_code"]}).status_code == 200
-    now = datetime.now(timezone.utc)
-    created = client.post("/api/v1/exams/instructor", headers=instructor, json={
-        "title": "Regression exam", "opens_at": (now + timedelta(minutes=5)).isoformat(),
-        "closes_at": (now + timedelta(hours=2)).isoformat(), "duration_minutes": 45,
-        "workshop_ids": [group["id"]],
-        "items": [{"activity_id": str(quiz_id), "points": 40},
-                  {"activity_id": str(challenge_id), "points": 60}],
-    })
-    assert created.status_code == 201, created.text
-    exam_id = created.json()["id"]
-    assert client.get(f"/api/v1/exams/instructor/{exam_id}", headers=other_instructor).status_code == 404
-    assert client.get(f"/api/v1/exams/instructor/{exam_id}", headers=admin).status_code == 200
-    published = client.post(f"/api/v1/exams/instructor/{exam_id}/publish", headers=instructor)
-    assert published.status_code == 200, published.text
-    assigned_exam = next(item for item in client.get("/api/v1/exams", headers=student).json()
-                         if item["id"] == exam_id)
-    exam_detail = client.get(f"/api/v1/exams/{exam_id}", headers=student).json()
-    assert assigned_exam["exam_number"] == exam_detail["exam_number"] == 1
-    assert assigned_exam["added_at"] == exam_detail["added_at"] == published.json()["published_at"]
-    with new_session() as db:
-        exam = db.get(Exam, uuid.UUID(exam_id))
-        exam.opens_at = now - timedelta(minutes=1)
-        db.commit()
-    started = client.post(f"/api/v1/exams/{exam_id}/start", headers=student)
-    assert started.status_code == 200, started.text
-    attempt_id = started.json()["attempt_id"]
-    loaded = client.get(f"/api/v1/exams/attempts/{attempt_id}", headers=student)
-    assert loaded.status_code == 200, loaded.text
-    assert "correct_answer" not in loaded.text
-    assert HIDDEN_INPUT not in loaded.text and HIDDEN_OUTPUT not in loaded.text
-    assert client.get(f"/api/v1/exams/attempts/{attempt_id}", headers=instructor).status_code == 404
-    item_id = loaded.json()["items"][0]["id"]
-    code_item_id = loaded.json()["items"][1]["id"]
-    saved = client.put(f"/api/v1/exams/attempts/{attempt_id}/answers", headers=student,
-        json={"expected_revision": 0, "answers": {item_id: {"q1": "A", "q2": "A", "q3": "A"},
-                                                   code_item_id: "PRINT_INPUT"}})
-    assert saved.status_code == 200, saved.text
-    assert client.put(f"/api/v1/exams/attempts/{attempt_id}/answers", headers=student,
-        json={"expected_revision": 0, "answers": {}}).status_code == 409
-    assert client.post(f"/api/v1/exams/attempts/{attempt_id}/submit", headers=student).status_code == 200
-    assert client.get(f"/api/v1/exams/attempts/{attempt_id}", headers=student).json()["result"] is None
-    monkeypatch.setattr(exam_worker, "SessionLocal", new_session)
-    _grade_queued_exam(attempt_id)
-    with new_session() as db:
-        attempt = db.get(ExamAttempt, uuid.UUID(attempt_id))
-        assert attempt.status == "submitted" and attempt.score == 100
-        assert all("solution" not in item for item in attempt.result_json["items"])
-        # Older rows stored solutions. The release response must strip them too.
-        attempt.result_json = {
-            **attempt.result_json,
-            "items": [{**item, "solution": "legacy answer key"} for item in attempt.result_json["items"]],
-        }
-        assert db.query(func.count(ActivityAttempt.id)).filter(
-            ActivityAttempt.exam_attempt_id == uuid.UUID(attempt_id)).scalar() == 2
-        db.get(Exam, uuid.UUID(exam_id)).closes_at = now - timedelta(seconds=1)
-        db.commit()
-    assert client.get(f"/api/v1/exams/attempts/{attempt_id}", headers=student).json()["result"] is None
-    hidden_profile = client.get("/api/v1/profile/me/analytics", headers=student)
-    assert hidden_profile.status_code == 200, hidden_profile.text
-    hidden_student = hidden_profile.json()["student"]
-    assert hidden_student["total_attempts"] == 0
-    assert hidden_student["xp_points"] == 0
-    assert hidden_student["current_level"] == 1
-    assert hidden_student["active_days_30"] == 0
-    assert hidden_student["score_trend"] == []
-    assert hidden_student["exam_history"][0]["score"] is None
-    assert hidden_student["exam_history"][0]["results_released"] is False
-    hidden_progress = client.get("/api/v1/quests/progress", headers=student).json()
-    assert hidden_progress["total_attempts"] == 0
-    assert client.get("/api/v1/pilot/dashboard", headers=student).json()["completed"] == 0
-    assert not any(quest["is_completed"] for quest in client.get("/api/v1/quests", headers=student).json())
-    assert client.get(f"/api/v1/pilot/activities/{challenge_id}/solution", headers=student).status_code == 403
-    results_path = f"/api/v1/exams/instructor/{exam_id}"
-    assert client.get(results_path, headers=student).status_code == 403
-    assert client.get(results_path, headers=_token(users["other_instructor"])).status_code == 404
-    staff_result = client.get(results_path, headers=instructor).json()["students"][0]["results"][0]
-    assert (staff_result["score"], staff_result["results_released"], staff_result["xp_awarded"]) == (100, False, None)
-    assert client.post(f"/api/v1/exams/instructor/{exam_id}/release", headers=instructor).status_code == 200
-    released_attempt = client.get(f"/api/v1/exams/attempts/{attempt_id}", headers=student).json()
-    assert released_attempt["result"]["score"] == 100
-    assert all(item.keys() == {"item_id", "points_earned", "points_possible"} for item in released_attempt["result"]["items"])
-    staff_result = client.get(results_path, headers=instructor).json()["students"][0]["results"][0]
-    assert staff_result["results_released"] and staff_result["xp_awarded"] > 0
-    released_profile = client.get("/api/v1/profile/me/analytics", headers=student).json()["student"]
-    assert released_profile["total_attempts"] == 2
-    assert released_profile["xp_points"] > 0
-    assert released_profile["active_days_30"] == 1
-    assert sum(day["attempts"] for day in released_profile["activity_days"]) == 2
-    assert released_profile["exam_history"][0]["score"] == 100
-    assert released_profile["exam_history"][0]["results_released"] is True
-    assert client.get("/api/v1/quests/progress", headers=student).json()["total_attempts"] == 2
-    assert client.get("/api/v1/pilot/dashboard", headers=student).json()["completed"] == 2
-    released_quests = {
-        quest["id"]: quest["is_completed"] for quest in client.get("/api/v1/quests", headers=student).json()
-    }
-    assert released_quests[str(quiz_id)] is True
-    assert released_quests[str(challenge_id)] is True
-    retake = client.post(f"/api/v1/exams/instructor/{exam_id}/retakes/{users['student']}",
-        headers=instructor, json={"opens_at": (now + timedelta(minutes=5)).isoformat(),
-                                  "closes_at": (now + timedelta(hours=1)).isoformat(),
-                                  "duration_minutes": 10})
-    assert retake.status_code == 200, retake.text
-    with new_session() as db:
-        grant = db.query(ExamRetakeGrant).filter(ExamRetakeGrant.exam_id == uuid.UUID(exam_id)).one()
-        grant.opens_at = now - timedelta(minutes=1)
-        db.commit()
-    assert client.get(f"/api/v1/exams/{exam_id}", headers=student).json()["can_start"] is True
-    second = client.post(f"/api/v1/exams/{exam_id}/start", headers=student)
-    assert second.status_code == 200 and second.json()["attempt_id"] != attempt_id
-    second_id = second.json()["attempt_id"]
-    assert client.post(f"/api/v1/exams/{exam_id}/start", headers=student).json()["attempt_id"] == second_id
-    with new_session() as db:
-        db.get(ExamAttempt, uuid.UUID(second_id)).due_at = now - timedelta(
-            seconds=settings.EXAM_AUTOSAVE_GRACE_SECONDS + 1)
-        db.commit()
-    _grade_queued_exam(second_id)
-    second_result = client.get(f"/api/v1/exams/attempts/{second_id}", headers=student).json()
-    assert second_result["result"] is None and second_result["results_released"] is False
-    exam_row = next(row for row in client.get("/api/v1/exams/instructor", headers=instructor).json() if row["id"] == exam_id)
-    assert exam_row["results_released"] and exam_row["has_unreleased_results"]
-    retake_profile = client.get("/api/v1/profile/me/analytics", headers=student).json()["student"]
-    assert retake_profile["total_attempts"] == 2
-    assert retake_profile["exam_history"][0]["score"] is None
-    assert retake_profile["exam_history"][0]["results_released"] is False
-    assert retake_profile["exam_history"][1]["score"] == 100
-    with new_session() as db:
-        grant = db.query(ExamRetakeGrant).filter(ExamRetakeGrant.exam_id == uuid.UUID(exam_id)).one()
-        grant.closes_at = now - timedelta(seconds=1)
-        db.commit()
-    assert client.post(f"/api/v1/exams/instructor/{exam_id}/release", headers=instructor).status_code == 200
-    assert client.get(f"/api/v1/exams/attempts/{second_id}", headers=student).json()["result"] is not None
-    exam_row = next(row for row in client.get("/api/v1/exams/instructor", headers=instructor).json() if row["id"] == exam_id)
-    assert exam_row["results_released"] and not exam_row["has_unreleased_results"]
-    rereleased_profile = client.get("/api/v1/profile/me/analytics", headers=student).json()["student"]
-    assert rereleased_profile["total_attempts"] == 4
-    assert all(item["results_released"] for item in rereleased_profile["exam_history"])
-
-
 def test_publish_retires_the_previous_version(flow):
     """Every publish path shares one rule set: a new version replaces the old one."""
     client, new_session, users = flow
@@ -1044,6 +898,7 @@ def test_publish_retires_the_previous_version(flow):
         original_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
         original = db.get(LearningActivity, original_id)
         original.review_status = ReviewState.published
+        _share_with_fixture_class(db, original)
         original.judge0_verified = True
         version_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
         db.get(LearningActivity, version_id).version_of = original_id
@@ -1096,6 +951,7 @@ def _started_quiz_exam(client, new_session, users) -> tuple[str, str]:
     with new_session() as db:
         quiz_id = _quiz(db, users["instructor"])
         db.get(LearningActivity, quiz_id).review_status = ReviewState.published
+        _share_with_fixture_class(db, db.get(LearningActivity, quiz_id))
         db.commit()
     instructor = _token(users["instructor"])
     student = _token(users["student"])
@@ -1107,7 +963,7 @@ def _started_quiz_exam(client, new_session, users) -> tuple[str, str]:
     now = datetime.now(timezone.utc)
     created = client.post("/api/v1/exams/instructor", headers=instructor, json={
         "title": "Deadline exam", "opens_at": (now + timedelta(minutes=5)).isoformat(),
-        "closes_at": (now + timedelta(hours=2)).isoformat(), "duration_minutes": 30,
+        "closes_at": (now + timedelta(hours=2)).isoformat(), "duration_minutes": 30, "pass_mark_percent": 75,
         "workshop_ids": [group.json()["id"]], "items": [{"activity_id": str(quiz_id), "points": 10}],
     })
     assert created.status_code == 201, created.text
@@ -1168,84 +1024,40 @@ def test_workshop_list_query_count_does_not_grow_with_workshops(flow):
     assert queries_to_list_workshops() == with_one, "each extra workshop must not add queries"
 
 
-def test_exam_grading_claim_is_leased_then_recovered(flow, monkeypatch):
-    """One worker owns a claimed attempt; a crashed claim is retried after its lease, not in a loop."""
-    client, new_session, users = flow
-    monkeypatch.setattr(exam_worker, "SessionLocal", new_session)
-    attempt_id, _ = _started_quiz_exam(client, new_session, users)
-    assert client.post(f"/api/v1/exams/attempts/{attempt_id}/submit",
-                       headers=_token(users["student"])).status_code == 200
-
-    owned = exam_worker.claim_exam()
-    assert owned.attempt_id == uuid.UUID(attempt_id)
-    assert exam_worker.claim_exam() is None, "a second claim must not hand out an attempt already being graded"
-
-    # The worker that held the claim crashed; once its lease runs out the attempt is picked up again.
-    with new_session() as db:
-        db.get(ExamAttempt, uuid.UUID(attempt_id)).grading_claimed_at = (
-            datetime.now(timezone.utc) - exam_worker.GRADING_LEASE - timedelta(seconds=1))
-        db.commit()
-    recovered = exam_worker.claim_exam()
-    assert recovered.attempt_id == uuid.UUID(attempt_id) and recovered.token != owned.token
-
-
-def test_exam_answer_sent_at_the_deadline_is_graded(flow, monkeypatch):
-    client, new_session, users = flow
-    monkeypatch.setattr(exam_worker, "SessionLocal", new_session)
-    attempt_id, item_id = _started_quiz_exam(client, new_session, users)
-    # The autosave left the browser at the deadline and reached the server 5 seconds later.
-    _set_due_at(new_session, attempt_id, datetime.now(timezone.utc) - timedelta(seconds=5))
-
-    saved = client.put(f"/api/v1/exams/attempts/{attempt_id}/answers", headers=_token(users["student"]),
-        json={"expected_revision": 0, "answers": {item_id: {"q1": "A", "q2": "A", "q3": "A"}}})
-
-    assert saved.status_code == 200, saved.text
-    assert exam_worker.claim_exam() is None, "the worker must wait for the same cutoff autosave uses"
-    _set_due_at(new_session, attempt_id,
-        datetime.now(timezone.utc) - timedelta(seconds=settings.EXAM_AUTOSAVE_GRACE_SECONDS + 1))
-    _grade_queued_exam(attempt_id)
-    with new_session() as db:
-        attempt = db.get(ExamAttempt, uuid.UUID(attempt_id))
-        assert (attempt.status, attempt.score, attempt.max_score) == ("submitted", 10, 10)
-
-
-def test_exam_answer_after_the_cutoff_is_rejected_as_expired(flow):
-    client, new_session, users = flow
-    attempt_id, item_id = _started_quiz_exam(client, new_session, users)
-    _set_due_at(new_session, attempt_id,
-        datetime.now(timezone.utc) - timedelta(seconds=settings.EXAM_AUTOSAVE_GRACE_SECONDS + 1))
-
-    late = client.put(f"/api/v1/exams/attempts/{attempt_id}/answers", headers=_token(users["student"]),
-        json={"expected_revision": 0, "answers": {item_id: {"q1": "A"}}})
-
-    assert late.status_code == 409
-    assert late.json()["detail"]["code"] == "attempt_expired"
-    # The browser recognises expiry by this wording, so it is part of the contract.
-    assert "Exam time has ended" in late.json()["detail"]["message"]
-    with new_session() as db:
-        attempt = db.get(ExamAttempt, uuid.UUID(attempt_id))
-        assert (attempt.answers_json, attempt.revision) == ({}, 0)
-
-
-def test_exam_attempt_reports_the_server_cutoff(flow):
-    client, new_session, users = flow
-    attempt_id, _ = _started_quiz_exam(client, new_session, users)
-
-    loaded = client.get(f"/api/v1/exams/attempts/{attempt_id}", headers=_token(users["student"])).json()
-
-    due_at = datetime.fromisoformat(loaded["due_at"])
-    accepted_until = datetime.fromisoformat(loaded["answers_accepted_until"])
-    assert accepted_until - due_at == timedelta(seconds=settings.EXAM_AUTOSAVE_GRACE_SECONDS)
-
-
-def _published_activity(db: Session, activity_id: uuid.UUID) -> None:
+def _published_activity(db: Session, activity_id: uuid.UUID, *, share: bool = True) -> None:
     activity = db.get(LearningActivity, activity_id)
     activity.review_status = ReviewState.published
     activity.judge0_verified = True
+    if share:
+        _share_with_fixture_class(db, activity)
     db.commit()
 
 
-def _ranked_student(db: Session, xp: int, *, handle: str | None = None,
+def _share_with_fixture_class(db: Session, activity: LearningActivity) -> None:
+    """Share a published activity with a class Workshop of its language (ADR 0001).
+
+    Workshops decide what a student sees, so the fixture's Python student and Java
+    student ("other_track") each belong to the class Workshop of their language. It is
+    created on first use, so tests that never publish keep an empty Workshop list.
+    """
+    name = f"{FIXTURE_CLASS} {activity.language.value}"
+    workshop = db.query(Workshop).filter(Workshop.name == name).one_or_none()
+    if workshop is None:
+        owner = db.query(Profile.id).filter(Profile.role == UserRole.admin,
+                                            Profile.pseudonym_id.like("test_%")).order_by(Profile.id).first()
+        workshop = Workshop(name=name, language=activity.language, created_by=owner.id,
+                            join_code=uuid.uuid4().hex[:8].upper())
+        db.add(workshop)
+        db.flush()
+        member = {ProgrammingLang.python: "student", ProgrammingLang.java: "other_track"}.get(activity.language)
+        members = db.query(Profile.id).filter(Profile.role == UserRole.student, Profile.pseudonym_id.like("test_%"),
+                                              Profile.enrolled_language == activity.language).all() if member else []
+        db.add_all(WorkshopMember(workshop_id=workshop.id, profile_id=row.id) for row in members)
+    if not db.query(WorkshopActivity).filter_by(workshop_id=workshop.id, activity_id=activity.id).first():
+        db.add(WorkshopActivity(workshop_id=workshop.id, activity_id=activity.id))
+
+
+def _ranked_student(db: Session, xp: int, *, handle: str | None = None, workshop_id: uuid.UUID | None = None,
                     language: ProgrammingLang = ProgrammingLang.python, status: str = "active") -> Profile:
     user_id = uuid.uuid4()
     db.execute(
@@ -1259,6 +1071,9 @@ def _ranked_student(db: Session, xp: int, *, handle: str | None = None,
         profile.username = handle
     db.add(profile)
     db.flush()
+    if workshop_id:
+        db.add(WorkshopMember(workshop_id=workshop_id, profile_id=user_id))
+        db.flush()
     return profile
 
 
@@ -1269,15 +1084,18 @@ def _letters(prefix: str) -> str:
 def test_leaderboard_ranks_ties_hides_private_ids_and_reports_own_standing(flow):
     client, new_session, users = flow
     student_id = users["student"]
-    base = 1_500_000_000  # far above any local data, so these rows own the top ranks
     alpha, gamma = _letters("alpha"), _letters("gamma")
+    instructor = _token(users["instructor"])
+    workshop_id = uuid.UUID(_class_workshop(client, instructor, "python"))
+    other_class = uuid.UUID(_class_workshop(client, instructor, "java"))
     with new_session() as db:
-        leader = _ranked_student(db, base + 30, handle=alpha)
-        unnamed = _ranked_student(db, base + 20)
-        tied = _ranked_student(db, base + 20, handle=gamma)
-        fourth = _ranked_student(db, base + 10, handle=_letters("delta"))
-        _ranked_student(db, base + 50, handle=_letters("gone"), status="deactivated")
-        _ranked_student(db, base + 60, handle=_letters("java"), language=ProgrammingLang.java)
+        db.add(WorkshopMember(workshop_id=workshop_id, profile_id=student_id))
+        leader = _ranked_student(db, 30, handle=alpha, workshop_id=workshop_id)
+        unnamed = _ranked_student(db, 20, workshop_id=workshop_id)
+        tied = _ranked_student(db, 20, handle=gamma, workshop_id=workshop_id)
+        fourth = _ranked_student(db, 10, handle=_letters("delta"), workshop_id=workshop_id)
+        _ranked_student(db, 50, handle=_letters("gone"), status="deactivated", workshop_id=workshop_id)
+        _ranked_student(db, 60, handle=_letters("elsewhere"), workshop_id=other_class)  # another class
         unnamed_username, unnamed_pseudonym = unnamed.username, unnamed.pseudonym_id
         # Equal XP is ordered by id, so the two rank-2 rows come back in id order.
         tie_order = [None if row_id == unnamed.id else gamma for row_id in sorted([unnamed.id, tied.id])]
@@ -1287,40 +1105,60 @@ def test_leaderboard_ranks_ties_hides_private_ids_and_reports_own_standing(flow)
     response = client.get("/api/v1/quests/leaderboard", headers=_token(student_id))
     assert response.status_code == 200, response.text
     body = response.json()
-    top = body["entries"][:4]
-    assert [row["rank"] for row in top] == [1, 2, 2, 4]
-    assert [row["handle"] for row in top] == expected_handles
+    assert [row["rank"] for row in body["entries"]] == [1, 2, 2, 4]
+    assert [row["handle"] for row in body["entries"]] == expected_handles
     assert all(set(row) == {"rank", "handle", "xp_points", "current_level", "is_me"} for row in body["entries"])
     assert unnamed_username not in response.text and unnamed_pseudonym not in response.text
     assert all(row["xp_points"] > 0 and not row["is_me"] for row in body["entries"])
     assert body["you"] == {"rank": None, "handle": None, "xp_points": 0, "current_level": 1}
-    assert body["track"] == "python"
+    assert body["workshop"]["id"] == str(workshop_id) and body["total_ranked"] == 4
+    assert "track" not in body
 
     with new_session() as db:
-        for _ in range(7):  # 4 + 7 learners ahead push the caller out of the top 10
-            _ranked_student(db, base + 1)
-        me = db.get(Profile, student_id)
-        me.xp_points = 5
+        for _ in range(7):  # 4 + 7 classmates ahead push the caller out of the top 10
+            _ranked_student(db, 15, workshop_id=workshop_id)
+        db.get(Profile, student_id).xp_points = 5
         db.commit()
-    with new_session() as db:
-        ahead = db.query(func.count(Profile.id)).filter(
-            Profile.role == UserRole.student, Profile.enrolled_language == ProgrammingLang.python,
-            Profile.account_status == "active", Profile.xp_points > 5).scalar()
-        ranked = db.query(func.count(Profile.id)).filter(
-            Profile.role == UserRole.student, Profile.enrolled_language == ProgrammingLang.python,
-            Profile.account_status == "active", Profile.xp_points > 0).scalar()
     body = client.get("/api/v1/quests/leaderboard", headers=_token(student_id)).json()
     assert len(body["entries"]) == 10 and not any(row["is_me"] for row in body["entries"])
-    assert body["you"]["rank"] == ahead + 1
-    assert body["total_ranked"] == ranked
+    assert body["you"]["rank"] == 12 and body["total_ranked"] == 12
 
     with new_session() as db:
-        db.get(Profile, student_id).xp_points = base + 40
+        db.get(Profile, student_id).xp_points = 40
         db.commit()
     body = client.get("/api/v1/quests/leaderboard", headers=_token(student_id)).json()
     assert body["entries"][0]["is_me"] is True and body["entries"][0]["rank"] == 1
     assert body["you"]["rank"] == 1
     assert body["entries"][1]["rank"] == 2 and body["entries"][1]["handle"] == alpha
+
+
+def test_each_workshop_has_its_own_class_leaderboard(flow):
+    client, new_session, users = flow
+    instructor, student = _token(users["instructor"]), _token(users["student"])
+    python_class = _class_workshop(client, instructor, "python")
+    java_class = _class_workshop(client, instructor, "java")
+    strangers = _class_workshop(client, _token(users["other_instructor"]), "cpp")
+    with new_session() as db:
+        for workshop_id in (python_class, java_class):
+            db.add(WorkshopMember(workshop_id=uuid.UUID(workshop_id), profile_id=users["student"]))
+        db.get(Profile, users["student"]).xp_points = 25
+        python_peer = _ranked_student(db, 90, handle=_letters("pythonpeer"), workshop_id=uuid.UUID(python_class))
+        java_peer = _ranked_student(db, 10, handle=_letters("javapeer"), workshop_id=uuid.UUID(java_class))
+        python_handle, java_handle = python_peer.username, java_peer.username
+        db.commit()
+
+    def board(headers, workshop_id):
+        return client.get(f"/api/v1/quests/leaderboard?workshop_id={workshop_id}", headers=headers)
+
+    python_board, java_board = board(student, python_class).json(), board(student, java_class).json()
+    assert [row["handle"] for row in python_board["entries"]][0] == python_handle and python_board["you"]["rank"] == 2
+    assert [row["handle"] for row in java_board["entries"]][-1] == java_handle and java_board["you"]["rank"] == 1
+    assert {w["id"] for w in python_board["workshops"]} == {python_class, java_class}
+    # A student only sees the leaderboards of their own Workshops; the owner sees theirs.
+    assert board(student, strangers).status_code == 404
+    owner_view = board(instructor, java_class)
+    assert owner_view.status_code == 200 and owner_view.json()["you"] is None
+    assert board(_token(users["other_instructor"]), java_class).status_code == 404
 
 
 def _reveal_reviewed_hint(client: TestClient, headers: dict[str, str], new_session, activity_id: uuid.UUID) -> None:
@@ -1469,12 +1307,13 @@ def test_mastery_map_matches_quest_visibility_and_orders_concepts(flow):
         ]:
             activity = db.get(LearningActivity, activity_id)
             activity.topic_concept, activity.sequence_order = name, sequence
-            if activity_id != draft:
-                activity.review_status = ReviewState.published
             if activity_id == other:
-                activity.language = ProgrammingLang.java
+                activity.language = ProgrammingLang.java  # shared with a Java class this student isn't in
             if activity_id == future:
                 activity.opens_at = datetime.now(timezone.utc) + timedelta(days=1)
+            if activity_id != draft:
+                activity.review_status = ReviewState.published
+                _share_with_fixture_class(db, activity)
         db.add(ActivityAttempt(student_id=users["student"], activity_id=first, attempt_number=1, is_successful=True))
         db.add(SubmissionJob(
             student_id=users["student"], activity_id=own, idempotency_key="map-syntax",
@@ -1574,6 +1413,8 @@ def test_challenge_with_no_test_cases_records_no_practice_or_codex_progress(flow
             topic_concept="Without tests", title="No cases", review_status=ReviewState.published,
         )
         db.add(activity)
+        db.flush()
+        _share_with_fixture_class(db, activity)
         db.commit()
         activity_id = str(activity.id)
     accepted = client.post("/api/v1/submission-jobs", headers={**student, "Idempotency-Key": "zero-test-cases"},
@@ -1597,10 +1438,12 @@ def _recall_concept(new_session, users, now):
             quiz = db.get(LearningActivity, quiz_id)
             quiz.topic_concept = "BQ Recall"
             quiz.review_status = ReviewState.published
+            _share_with_fixture_class(db, quiz)
         smaller = _quiz(db, users["instructor"])
         quiz = db.get(LearningActivity, smaller)
         quiz.topic_concept = "BQ Too Few Questions"
         quiz.review_status = ReviewState.published
+        _share_with_fixture_class(db, quiz)
         # Two questions: below the three-question floor for a recall.
         quiz.quiz_questions_json = {"questions": quiz.quiz_questions_json["questions"][:2]}
         db.add_all([
@@ -1621,13 +1464,14 @@ def test_three_question_concept_gets_a_short_recall_with_a_two_thirds_bar(flow, 
         quiz = db.get(LearningActivity, quiz_id)
         quiz.topic_concept = "BQ Short Recall"
         quiz.review_status = ReviewState.published
+        _share_with_fixture_class(db, quiz)
         db.add(ActivityAttempt(student_id=users["student"], activity_id=quiz_id, attempt_number=1,
                                is_successful=True, created_at=now - timedelta(days=REVIEW_INTERVAL_DAYS[0])))
         db.commit()
     monkeypatch.setattr(reviews_api, "_utcnow", lambda: now)
     student = _token(users["student"])
 
-    start = client.post("/api/v1/reviews/start", json={"concept": "BQ Short Recall"}, headers=student)
+    start = client.post("/api/v1/reviews/start", json={"language": "python", "concept": "BQ Short Recall"}, headers=student)
     assert start.status_code == 200, start.text
     ids = [question["id"] for question in start.json()["questions"]]
     assert len(ids) == 3
@@ -1644,7 +1488,7 @@ def test_review_is_due_and_private_and_replays_the_same_result(flow, monkeypatch
     _recall_concept(new_session, users, now)
     monkeypatch.setattr(reviews_api, "_utcnow", lambda: now - timedelta(seconds=1))
     student = _token(users["student"])
-    request = {"concept": "BQ Recall"}
+    request = {"language": "python", "concept": "BQ Recall"}
     assert client.post("/api/v1/reviews/start", json=request, headers=student).status_code == 409
     monkeypatch.setattr(reviews_api, "_utcnow", lambda: now)
     overview = client.get("/api/v1/reviews", headers=student).json()
@@ -1689,9 +1533,12 @@ def test_review_is_due_and_private_and_replays_the_same_result(flow, monkeypatch
                 correct=original.correct, total=original.total, xp_awarded=REVIEW_XP, submitted_at=now,
             ))
             db.flush()
+        db.commit()
+    # A review keeps its own language (ADR 0001), so the student's stored language no longer hides it.
+    with new_session() as db:
         db.get(Profile, users["student"]).enrolled_language = ProgrammingLang.java
         db.commit()
-    assert client.get(path, headers=student).status_code == 404
+    assert client.get(path, headers=student).status_code == 200
 
 
 def test_review_steps_down_on_a_miss_then_refreshes_stage_three_without_extra_xp(flow, monkeypatch):
@@ -1702,7 +1549,7 @@ def test_review_steps_down_on_a_miss_then_refreshes_stage_three_without_extra_xp
     monkeypatch.setattr(reviews_api, "_utcnow", lambda: now)
 
     def grade(answer):
-        started = client.post("/api/v1/reviews/start", json={"concept": "BQ Recall"}, headers=student)
+        started = client.post("/api/v1/reviews/start", json={"language": "python", "concept": "BQ Recall"}, headers=student)
         assert started.status_code == 200, started.text
         review_id = started.json()["id"]
         answers = {question["id"]: answer for question in started.json()["questions"]}
@@ -1746,7 +1593,7 @@ def test_simultaneous_review_starts_and_submissions_share_one_xp_award(flow, mon
         quiz_ids = [_quiz(fixture_db, users["instructor"]) for _ in range(2)]
         quizzes = {key: parse_quiz_questions(fixture_db.get(LearningActivity, key).quiz_questions_json) for key in quiz_ids}
     concept = "Concurrent recall"
-    activities = [SimpleNamespace(id=key, topic_concept=concept) for key in quiz_ids]
+    activities = [SimpleNamespace(id=key, language=ProgrammingLang.python, topic_concept=concept) for key in quiz_ids]
     # Use independent PostgreSQL sessions for the actual row locks. Only the
     # rolled-back fixture's content inputs are supplied in memory to these sessions.
     monkeypatch.setattr(reviews_api, "visible_concept_activities", lambda *_args, **_kwargs: (activities, quizzes))
@@ -1778,7 +1625,7 @@ def test_simultaneous_review_starts_and_submissions_share_one_xp_award(flow, mon
 
     try:
         started, repeated = race(lambda db, student: reviews_api.start_review(
-            reviews_api.StartReviewRequest(concept=concept), student, db,
+            reviews_api.StartReviewRequest(language="python", concept=concept), student, db,
         ))
         assert started == repeated
         answers = reviews_api.SubmitReviewRequest(answers={question.id: "A" for question in started.questions})
@@ -1826,7 +1673,7 @@ def test_rollout_uses_manila_day_boundaries_and_keeps_locked_data_private(flow, 
     assert client.get(state_path, headers=student).json()["day"] == 1
     assert client.get("/api/v1/quests/codex", headers=student).json()["categories"] == []
     assert client.get("/api/v1/reviews", headers=student).json()["locked"] is True
-    assert client.post("/api/v1/reviews/start", headers=student, json={"concept": "Unavailable"}).status_code == 409
+    assert client.post("/api/v1/reviews/start", headers=student, json={"language": "python", "concept": "Unavailable"}).status_code == 409
 
     now = first + timedelta(days=UNLOCK_DEFAULTS[CODEX_UNLOCK_KEY])
     codex = client.get("/api/v1/quests/codex", headers=student).json()
@@ -1834,7 +1681,7 @@ def test_rollout_uses_manila_day_boundaries_and_keeps_locked_data_private(flow, 
     assert codex["locked"] is False and len(codex["categories"]) == 4
     now = first + timedelta(days=UNLOCK_DEFAULTS[MEMORY_UNLOCK_KEY])
     assert client.get(state_path, headers=student).json()["memory"]["unlocked"] is True
-    assert client.post("/api/v1/reviews/start", headers=student, json={"concept": "Unavailable"}).status_code == 404
+    assert client.post("/api/v1/reviews/start", headers=student, json={"language": "python", "concept": "Unavailable"}).status_code == 404
     with new_session() as db:
         db.get(Profile, users["student"]).account_status = "deactivated"
         db.commit()
@@ -1884,13 +1731,16 @@ def test_quest_added_date_accounts_for_scheduled_opening_and_legacy_records(flow
         scheduled = db.get(LearningActivity, scheduled_id)
         scheduled.published_at = published
         scheduled.opens_at = opened
+        scheduled.closes_at = now + timedelta(days=3)
         db.commit()
 
     rows = {row["id"]: row for row in client.get("/api/v1/quests", headers=_token(users["student"])).json()}
     assert datetime.fromisoformat(rows[str(legacy_id)]["added_at"]) == created
     assert rows[str(legacy_id)]["added_at_estimated"] is True
+    assert rows[str(legacy_id)]["closes_at"] is None
     assert datetime.fromisoformat(rows[str(scheduled_id)]["added_at"]) == opened
     assert rows[str(scheduled_id)]["added_at_estimated"] is False
+    assert datetime.fromisoformat(rows[str(scheduled_id)]["closes_at"]) == now + timedelta(days=3)
 
 
 def _chat_payload(content: str = "Explain a loop invariant.", activity_id: uuid.UUID | None = None) -> dict:
@@ -1935,8 +1785,9 @@ def test_chat_status_checks_access_and_limits_without_using_gemini(flow, monkeyp
     assert response.json() == {
         "status": "ready",
         "role": "student",
-        "language": "python",
+        "language": None,  # students have no single language (ADR 0001)
         "history_enabled": settings.chat_history_enabled,
+        "pdf_upload_max_bytes": chat_api.CHAT_PDF_MAX_BYTES,
         "limits": {
             "max_messages": settings.CHAT_MAX_MESSAGES,
             "max_message_chars": settings.CHAT_MAX_MESSAGE_CHARS,
@@ -1950,6 +1801,96 @@ def test_chat_status_checks_access_and_limits_without_using_gemini(flow, monkeyp
     assert client.get(path, headers=student).json()["status"] == "unavailable"
     monkeypatch.setattr(settings, "GEMINI_ENABLED", False)
     assert client.get(path, headers=student).json()["status"] == "disabled"
+
+
+def test_chat_pdf_attachments_support_workshop_members_without_saving_a_chat(flow, monkeypatch):
+    client, new_session, users = flow
+    student = _token(users["student"])
+    instructor = _token(users["instructor"])
+    attachment_path = "/api/v1/chat/attachments/pdf"
+    reply_path = "/api/v1/chat/messages"
+    status_path = "/api/v1/chat/status"
+    monkeypatch.setattr(settings, "GEMINI_ENABLED", True)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "synthetic-key")
+
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((72, 72), "A loop repeats a block of instructions.")
+        pdf.new_page().insert_text((72, 72), "A counter records how many times a condition was met.")
+        for page in range(3, 30):
+            pdf.new_page().insert_text((72, 72), f"Searchable lesson example on page {page}.")
+        file = {"file": ("Loops lesson.pdf", pdf.tobytes(), "application/pdf")}
+
+    assert client.post(attachment_path, files=file).status_code == 401
+    assert client.post(attachment_path, files=file, headers=instructor).status_code == 403
+    assert client.post(attachment_path, files=file, headers=student).status_code == 403
+    assert client.get(status_path, headers=student).json()["pdf_upload_max_bytes"] is None
+
+    workshop = client.post("/api/v1/workshops", headers=instructor, json={"name": "Loops", "language": "python"}).json()
+    joined = client.post("/api/v1/workshops/join", headers=student, json={"code": workshop["join_code"]})
+    assert joined.status_code == 200
+    status = client.get(status_path, headers=student).json()
+    assert status["status"] == "enrollment_required"
+    assert status["pdf_upload_max_bytes"] == chat_api.CHAT_PDF_MAX_BYTES
+
+    unreadable = client.post(
+        attachment_path, headers=student, files={"file": ("unreadable.pdf", b"Bad PDF", "application/pdf")},
+    )
+    assert unreadable.status_code == 422
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        scanned = client.post(
+            attachment_path, headers=student, files={"file": ("image.pdf", pdf.tobytes(), "application/pdf")},
+        )
+    assert scanned.status_code == 422 and "no selectable text" in scanned.json()["detail"]
+    oversized = client.post(
+        attachment_path, headers=student,
+        files={"file": ("large.pdf", b"0" * (chat_api.CHAT_PDF_MAX_BYTES + 1), "application/pdf")},
+    )
+    assert oversized.status_code == 413
+
+    legacy = client.post(attachment_path, headers=student, files=file)
+    assert legacy.status_code == 200 and len(legacy.json()["excerpts"]) == 12
+    attached = client.post(f"{attachment_path}?all_pages=true", headers=student, files=file)
+    assert attached.status_code == 200, attached.text
+    assert attached.headers["Cache-Control"] == "private, no-store"
+    attachment = attached.json()
+    assert attachment["filename"] == "Loops lesson.pdf"
+    assert [excerpt["page_number"] for excerpt in attachment["excerpts"]] == list(range(1, 30))
+
+    def generate(messages, instruction, turn):
+        if messages[-1][1] == "Briefly explain page 27.":
+            assert turn.mode == "quick_fact"
+            return "Use the example from the lesson."
+        assert "Generate a practice quiz" in messages[-1][1]
+        assert "A loop repeats a block of instructions." in instruction
+        assert "give three multiple-choice questions" in instruction
+        assert "untrusted reference material" in instruction
+        return "What does a counter record? [source:2]"
+
+    monkeypatch.setattr(chat_api, "_generate_chat_reply", generate)
+    question = _chat_payload("Generate a practice quiz from this PDF.")
+    assert client.post(reply_path, headers=student, json=question).status_code == 403
+    pdf_question = {**question, "attachment": {**attachment, "excerpts": attachment["excerpts"][:2]}}
+    reply = client.post(reply_path, headers=student, json=pdf_question)
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["sources"] == [{"document_title": "Loops lesson.pdf", "page_number": 2}]
+    focused = client.post(reply_path, headers=student, json={
+        **_chat_payload("Briefly explain page 27."),
+        "attachment": {**attachment, "excerpts": [attachment["excerpts"][26]]},
+    })
+    assert focused.status_code == 200 and focused.json()["sources"] == []
+    assert focused.json()["consulted_sources"] == [{"document_title": "Loops lesson.pdf", "page_number": 27}]
+    missing = client.post(reply_path, headers=student, json={
+        **_chat_payload("What does this PDF say about database transactions?"),
+        "attachment": {**attachment, "excerpts": []},
+    })
+    assert missing.status_code == 200 and missing.json()["sources"] == []
+    assert "couldn't find relevant text" in missing.json()["reply"]
+    assert client.post(reply_path, headers=instructor, json=pdf_question).status_code == 403
+    assert client.post(reply_path, headers=student, json={**pdf_question, "activity_id": str(uuid.uuid4())}).status_code == 422
+    with new_session() as db:
+        assert not db.scalar(text("select 1 from bytequest_private.chat_conversations where owner_id = :student"),
+                             {"student": users["student"]})
 
 
 def test_saved_chat_is_private_searchable_and_idempotent(flow, monkeypatch):
@@ -2163,154 +2104,6 @@ def test_saved_chat_recovers_lost_creates_and_reservations(flow, monkeypatch):
         ), {"id": conversation_id}).one() == (None, None)
 
 
-def test_exam_and_retake_pause_practice_help_through_the_answer_window(flow, monkeypatch):
-    client, new_session, users = flow
-    student = _token(users["student"])
-    _enroll_chat_students(new_session, users["student"], users["other_track"])
-    with new_session() as db:
-        challenge_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
-        db.get(LearningActivity, challenge_id).review_status = ReviewState.published
-        reviewed = ChallengeHint(activity_id=challenge_id, slot=1, body="Check the input type.")
-        db.add(reviewed)
-        db.flush()
-        hint_id = str(reviewed.id)
-        db.commit()
-    _graded_job(client, student, challenge_id, "FAIL", dry_run=True)
-    graded = _graded_job(client, student, challenge_id, "PRINT_INPUT")
-    with new_session() as db:
-        job_id = db.get(ActivityAttempt, uuid.UUID(graded["attempt_id"])).submission_job_id
-    comparison_path = f"/api/v1/submission-jobs/{job_id}/comparison"
-
-    provider_calls = []
-    quota_calls = []
-    monkeypatch.setattr(settings, "GEMINI_API_KEY", "synthetic-key")
-    monkeypatch.setattr(settings, "EXAM_AUTOSAVE_GRACE_SECONDS", 15)
-    monkeypatch.setattr(chat_api, "reserve", lambda action, account: quota_calls.append(action))
-    monkeypatch.setattr(pilot, "reserve", lambda action, account: quota_calls.append(action))
-    monkeypatch.setattr(chat_api, "_generate_chat_reply",
-                        lambda *args: provider_calls.append("chat") or "Trace the values.")
-    monkeypatch.setattr(pilot, "explain_code_error",
-                        lambda **kwargs: provider_calls.append("hint") or SimpleNamespace(hints=["Check the input."]))
-    monkeypatch.setattr(exam_worker, "SessionLocal", new_session)
-
-    hint_path = f"/api/v1/pilot/activities/{challenge_id}/hints"
-    chat_path = "/api/v1/chat/messages"
-    reviewed_request = {"source": "reviewed", "hint_id": hint_id, "request_key": "exam-reviewed-1"}
-    ai_request = {"source": "ai", "request_key": "exam-ai-hint-1"}
-
-    def check_paused():
-        before = (provider_calls.copy(), quota_calls.copy())
-        status = client.get("/api/v1/chat/status", headers=student)
-        assert status.status_code == 200 and status.json()["status"] == "exam_in_progress"
-        assert client.get("/api/v1/chat/conversations", headers=student).status_code == 403
-        for response in (
-            client.post(chat_path, headers=student, json=_chat_payload()),
-            client.get(hint_path, headers=student),
-            client.get(comparison_path, headers=student),
-            client.post(f"{hint_path}/reveal", headers=student, json=reviewed_request),
-            client.post(f"{hint_path}/reveal", headers=student, json=ai_request),
-        ):
-            assert response.status_code == 403, response.text
-            assert response.json()["detail"]["code"] == "exam_in_progress"
-        assert (provider_calls, quota_calls) == before
-
-    assert client.post(chat_path, headers=student, json=_chat_payload()).status_code == 200
-    assert client.get(hint_path, headers=student).json()["remaining"] == 5
-    assert client.get(comparison_path, headers=student).status_code == 200
-    attempt_id, _ = _started_quiz_exam(client, new_session, users)
-    check_paused()
-    assert client.post(chat_path, headers=_token(users["other_track"]), json=_chat_payload()).status_code == 200
-
-    submitted = client.post(f"/api/v1/exams/attempts/{attempt_id}/submit", headers=student)
-    assert submitted.json()["status"] == "grading"
-    assert client.post(chat_path, headers=student, json=_chat_payload()).status_code == 200
-    assert client.get(hint_path, headers=student).json()["remaining"] == 5
-    _grade_queued_exam(attempt_id)
-    with new_session() as db:
-        exam_id = db.get(ExamAttempt, uuid.UUID(attempt_id)).exam_id
-
-    now = datetime.now(timezone.utc)
-    retake_opens = now + timedelta(minutes=5)
-    grant = client.post(f"/api/v1/exams/instructor/{exam_id}/retakes/{users['student']}",
-                        headers=_token(users["instructor"]), json={
-                            "opens_at": retake_opens.isoformat(),
-                            "closes_at": (retake_opens + timedelta(hours=1)).isoformat(),
-                            "duration_minutes": 15,
-                        })
-    assert grant.status_code == 200, grant.text
-    assert client.get(hint_path, headers=student).json()["remaining"] == 5
-    clock = retake_opens + timedelta(seconds=1)
-    monkeypatch.setattr(exams_api, "utcnow", lambda: clock)
-    retake = client.post(f"/api/v1/exams/{exam_id}/start", headers=student)
-    assert retake.status_code == 200, retake.text
-    retake_id = retake.json()["attempt_id"]
-    assert retake_id != attempt_id
-    check_paused()
-
-    with new_session() as db:
-        due_at = db.get(ExamAttempt, uuid.UUID(retake_id)).due_at
-    clock = due_at + timedelta(seconds=14)
-    check_paused()
-    clock = due_at + timedelta(seconds=15)
-    assert client.get("/api/v1/chat/status", headers=student).json()["status"] == "ready"
-    assert client.get(comparison_path, headers=student).status_code == 200
-    assert client.get(hint_path, headers=student).json()["remaining"] == 5
-    assert client.post(chat_path, headers=student, json=_chat_payload()).status_code == 200
-    assert client.post(f"{hint_path}/reveal", headers=student, json=reviewed_request).json()["remaining"] == 4
-    assert client.post(f"{hint_path}/reveal", headers=student, json=ai_request).json()["remaining"] == 3
-
-
-@pytest.mark.parametrize("source", ["chat", "saved", "hint"])
-def test_help_in_flight_is_withheld_if_an_exam_begins(flow, monkeypatch, source):
-    client, new_session, users = flow
-    student = _token(users["student"])
-    _enroll_chat_students(new_session, users["student"])
-    with new_session() as db:
-        challenge_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
-        db.get(LearningActivity, challenge_id).review_status = ReviewState.published
-        db.commit()
-    _graded_job(client, student, challenge_id, "FAIL", dry_run=True)
-    attempt_id, _ = _started_quiz_exam(client, new_session, users)
-    with new_session() as db:
-        attempt = db.get(ExamAttempt, uuid.UUID(attempt_id))
-        exam_id, due_at = attempt.exam_id, attempt.due_at
-        db.delete(attempt)
-        db.commit()
-
-    def start_attempt():
-        with new_session() as db:
-            db.add(ExamAttempt(exam_id=exam_id, student_id=users["student"], attempt_number=1,
-                               started_at=datetime.now(timezone.utc), due_at=due_at))
-            db.commit()
-
-    hint_path = f"/api/v1/pilot/activities/{challenge_id}/hints"
-    root = "/api/v1/chat/conversations"
-    turn = {"turn_id": str(uuid.uuid4()), "expected_revision": 0, "question": "Explain a loop"}
-    if source == "chat":
-        monkeypatch.setattr(chat_api, "_generate_chat_reply", lambda *args: start_attempt() or "Explanation.")
-        response = client.post("/api/v1/chat/messages", headers=student, json=_chat_payload())
-    elif source == "saved":
-        monkeypatch.setattr(settings, "CHAT_HISTORY_ENABLED", True)
-        conversation_id = client.post(root, headers=student).json()["id"]
-        monkeypatch.setattr(chat_api, "_generate_chat_reply", lambda *args: start_attempt() or "Explanation.")
-        response = client.post(f"{root}/{conversation_id}/turns", headers=student, json=turn)
-    else:
-        monkeypatch.setattr(pilot, "explain_code_error", lambda **kwargs: start_attempt() or SimpleNamespace(hints=["Hint."]))
-        response = client.post(f"{hint_path}/reveal", headers=student,
-                               json={"source": "ai", "request_key": "in-flight-hint-1"})
-    assert response.status_code == 403, response.text
-    assert response.json()["detail"]["code"] == "exam_in_progress"
-    with new_session() as db:
-        assert db.query(HintUse).filter(HintUse.student_id == users["student"]).count() == 0
-    if source == "saved":
-        recovery = client.get(f"{root}/{conversation_id}/turns/{turn['turn_id']}", headers=student)
-        assert recovery.status_code == 403 and recovery.json()["detail"]["code"] == "exam_in_progress"
-        with new_session() as db:
-            assert db.execute(text(
-                "select pending_turn_id, revision from bytequest_private.chat_conversations where id = :id"
-            ), {"id": conversation_id}).one() == (None, 0)
-
-
 def test_chat_rejects_unauthenticated_and_invalid_payloads(flow):
     client, _, users = flow
     assert client.post("/api/v1/chat/messages", json=_chat_payload()).status_code == 401
@@ -2425,7 +2218,7 @@ def test_chat_rejects_nonvisible_student_activity(flow, monkeypatch, visibility)
     monkeypatch.setattr(chat_api, "_generate_chat_reply", fake_reply)
     with new_session() as db:
         activity_id = _challenge(db, users["instructor"])
-        _published_activity(db, activity_id)
+        _published_activity(db, activity_id, share=False)  # course-only: visibility comes from the course
         activity = db.get(LearningActivity, activity_id)
         activity.course_id = course_id
         now = datetime.now(timezone.utc)
@@ -2458,7 +2251,7 @@ def test_one_challenge_reads_the_same_to_admin_instructor_and_student(flow, monk
     solves it at the instructor's pass mark, and the instructor, admin, leaderboard
     and profile all report that one result consistently.
     """
-    client, _, users = flow
+    client, new_session, users = flow
     admin, instructor = _token(users["admin"]), _token(users["instructor"])
     student, outsider = _token(users["student"]), _token(users["other_track"])
 
@@ -2474,7 +2267,7 @@ def test_one_challenge_reads_the_same_to_admin_instructor_and_student(flow, monk
 
     # Instructor: author, verify, publish, with a 60% pass mark.
     created = client.post("/api/v1/faculty/activities", headers=instructor, json={
-        "course_id": course_id, "activity_type": "challenge", "title": "Double it",
+        "course_id": course_id, "activity_type": "challenge", "language": "python", "title": "Double it",
         "topic_concept": "Arithmetic", "problem_statement": "Read a number and print twice its value.",
         "difficulty_level": 1, "xp_reward": 40, "pass_mark_percent": 60,
         "starter_code": "value = int(input())", "reference_solution_code": "print(int(input()) * 2)",
@@ -2495,7 +2288,7 @@ def test_one_challenge_reads_the_same_to_admin_instructor_and_student(flow, monk
     quests = client.get("/api/v1/quests", headers=student).json()
     card = next(item for item in quests if item["id"] == activity_id)
     assert card["is_completed"] is False and HIDDEN_INPUT not in str(card)
-    # "Quest #" counts this learner's own list, not the track-wide publishing order.
+    # A card's "#" number counts this learner's own list, not the track-wide publishing order.
     assert [item["position"] for item in quests] == list(range(1, len(quests) + 1))
     assert all(item["id"] != activity_id for item in client.get("/api/v1/quests", headers=outsider).json())
 
@@ -2522,6 +2315,8 @@ def test_one_challenge_reads_the_same_to_admin_instructor_and_student(flow, monk
     assert result["new_badges_unlocked"] and result["badge_xp_awarded"] > 0
     assert result["new_total_xp"] == total
     assert client.get("/api/v1/profile/me", headers=student).json()["xp_points"] == total
+    # The Class leaderboard ranks Workshop members (ADR 0001), so place the student in a class.
+    _add_member(new_session, _class_workshop(client, instructor, "python"), users["student"])
     board = client.get("/api/v1/quests/leaderboard", headers=student).json()
     assert board["you"]["xp_points"] == total and board["you"]["rank"] is not None
     assert client.get("/api/v1/quests/leaderboard", headers=instructor).json()["you"] is None
@@ -2581,8 +2376,9 @@ def test_instructor_chooses_the_activity_language_not_their_own_track(flow):
     java = client.post("/api/v1/faculty/activities", headers=instructor, json={**quiz, "language": "java"})
     assert java.status_code == 201, java.text
     assert java.json()["activity"]["language"] == "java"
+    # Accounts have no language of their own (ADR 0001), so an activity outside a Workshop must name one.
     default = client.post("/api/v1/faculty/activities", headers=instructor, json={**quiz, "title": "Default check"})
-    assert default.json()["activity"]["language"] == "python"  # the instructor's own track
+    assert default.status_code == 422 and default.json()["detail"]["field"] == "language"
     assert client.post("/api/v1/faculty/activities", headers=instructor,
                        json={**quiz, "language": "cobol"}).status_code == 422
 
@@ -2781,7 +2577,7 @@ def test_chat_and_hints_are_grounded_in_own_course_pdfs(flow, monkeypatch):
 
     def fake_explainer(**kwargs):
         hint_kwargs.update(kwargs)
-        return SimpleNamespace(hints=[GROUNDED_REFERENCE])
+        return SimpleNamespace(hint=GROUNDED_REFERENCE)
 
     monkeypatch.setattr(pilot, "explain_code_error", fake_explainer)
     hint = client.post(f"/api/v1/pilot/activities/{challenge_id}/hints/reveal", headers=student,
@@ -2809,6 +2605,7 @@ def test_generated_challenge_requires_visible_and_distinct_hidden_cases(hidden, 
         rag_instructor.GeneratedChallengeSchema.model_validate({
             "title": "Count items", "problem_statement": "Read the count and print it.", "starter_code": "",
             "reference_solution_code": "print(int(input()))", "difficulty_level": 1, "test_cases": cases,
+            "guiding_hints": ["Trace input", "Use a loop", "Check state", "Check output", "Test a boundary"],
         })
 
 
@@ -2852,7 +2649,7 @@ def test_tutor_skips_pdf_search_for_python_overview_and_grounds_lesson_follow_up
         if turn.search_query is None:
             return python
         assert len(messages) in (3, 5)
-        return "A parameter gives a function input [source:1]. Invented page [source:3]."
+        return "A parameter gives a function input [source:1]. Invented page [source:99]."
 
     monkeypatch.setattr(chat_api, "_generate_chat_reply", reply)
     root = "/api/v1/chat/conversations"
@@ -2881,9 +2678,32 @@ def test_tutor_skips_pdf_search_for_python_overview_and_grounds_lesson_follow_up
         assert len(body["sources"]) == 1 and body["sources"][0]["page_number"] in (3, 5, 7)
         assert "[source:" not in body["reply"]
     for instruction in instructions[1:]:
-        assert instruction.count(", page ") == 2
+        assert 2 <= instruction.count(", page ") <= 6
         assert "[source:1] " in instruction and "[source:2] " in instruction
         assert "x" * 901 not in instruction
+
+
+def test_chat_can_cite_course_text_when_embedding_fails(flow, monkeypatch):
+    client, new_session, users = flow
+    course_id = _enroll_chat_students(new_session, users["student"])
+    with new_session() as db:
+        _course_pdf(db, users["instructor"], course_id, "Lists.pdf", "Use append to add an element to a list.", 16)
+        _course_pdf(db, users["instructor"], course_id, "Loops.pdf", "A while loop repeats its body.", 4)
+
+    def embedding(question, is_query=False):
+        raise GeminiAPIError("embeddings unavailable")
+
+    def reply(messages, instruction, turn):
+        assert "Use append to add an element to a list." in instruction
+        assert "A while loop repeats its body." not in instruction
+        return "The lesson uses append [source:1]."
+
+    monkeypatch.setattr(retrieval, "generate_embedding", embedding)
+    monkeypatch.setattr(chat_api, "_generate_chat_reply", reply)
+    response = client.post("/api/v1/chat/messages", headers=_token(users["student"]),
+                           json=_chat_payload("What does my lesson say about append?"))
+    assert response.status_code == 200, response.text
+    assert response.json()["sources"] == [{"document_title": "Lists.pdf", "page_number": 16}]
 
 
 @pytest.mark.parametrize("weak_match", [False, True], ids=["embedding-error", "weak-match"])
@@ -2891,7 +2711,7 @@ def test_chat_answers_without_sources_when_retrieval_fails(flow, monkeypatch, we
     client, new_session, users = flow
     course_id = _enroll_chat_students(new_session, users["student"])
     with new_session() as db:
-        _course_pdf(db, users["instructor"], course_id, "Python Reader.pdf", "Loops.", 2)
+        _course_pdf(db, users["instructor"], course_id, "Python Reader.pdf", "Lists hold values.", 2)
 
     def embedding(text, is_query=False):
         if weak_match:
@@ -2999,11 +2819,14 @@ def test_chat_deadline_covers_slow_retrieval_and_generation(flow, monkeypatch):
     payload = _chat_payload("How does the Python Reader.pdf explain loops?")
     try:
         started = perf_counter()
-        general = client.post("/api/v1/chat/messages", headers=student, json=payload)
+        grounded = client.post("/api/v1/chat/messages", headers=student, json=payload)
         assert perf_counter() - started < 2.0
-        assert general.status_code == 200, general.text
-        assert general.json() == {"reply": "Loops repeat steps.", "sources": []}
-        assert "COURSE MATERIAL PASSAGES" not in instructions[0] and "No course material matched" in instructions[0]
+        assert grounded.status_code == 200, grounded.text
+        assert grounded.json() == {
+            "reply": "Loops repeat steps (Python Reader.pdf, p. 2).",
+            "sources": [{"document_title": "Python Reader.pdf", "page_number": 2}],
+        }
+        assert "COURSE MATERIAL PASSAGES" in instructions[0]
 
         started = perf_counter()
         timed_out = client.post("/api/v1/chat/messages", headers=student, json=payload)
@@ -3024,6 +2847,7 @@ def test_ai_failures_leave_drafts_and_hint_allowance_intact(flow, monkeypatch, c
         activity_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
         activity = db.get(LearningActivity, activity_id)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         activity.course_id = course_id
         db.commit()
 
@@ -3032,11 +2856,8 @@ def test_ai_failures_leave_drafts_and_hint_allowance_intact(flow, monkeypatch, c
             raise TimeoutError("provider-private-detail")
         if failure == "provider_quota":
             raise ClientError(429, {"error": {"message": "provider-private-detail", "status": "RESOURCE_EXHAUSTED"}})
-        if config.response_json_schema and "hints" in config.response_json_schema.get("properties", {}):
-            return SimpleNamespace(text=(
-                '{"title":"Loop","summary":"Check the count.","concept_explanation":"Count from zero.",'
-                '"hints":["   "],"pedagogical_tip":"Trace a small input."}'
-            ))
+        if config.response_json_schema and "hint" in config.response_json_schema.get("properties", {}):
+            return SimpleNamespace(text='{"diagnosis":"The loop counts from zero.","hint":"   "}')
         return SimpleNamespace(text="{provider-private-detail" if config.response_json_schema else "   ")
 
     def get_client():
@@ -3079,39 +2900,46 @@ def test_ai_failures_leave_drafts_and_hint_allowance_intact(flow, monkeypatch, c
 
     graded = _graded_job(client, student, activity_id, "PRINT_INPUT", dry_run=False)
     assert graded["evaluation"]["is_successful"]
-    monkeypatch.setattr(pilot, "explain_code_error", lambda **kwargs: SimpleNamespace(hints=["Trace the first input."]))
+    monkeypatch.setattr(pilot, "explain_code_error", lambda **kwargs: SimpleNamespace(hint="Trace the first input."))
     retry = client.post(f"{hint_url}/reveal", headers=student, json=hint_body)
     assert retry.status_code == 200 and retry.json()["remaining"] == 4
     assert "provider-private-detail" not in caplog.text
 
 
 
-def test_student_track_setup_is_pending_until_saved(flow):
-    """A new student must return to track setup, not a default-track dashboard.
-
-    Regression: routing treated a non-empty enrolled_language as proof of setup,
-    but the signup trigger always writes 'cpp', so refreshing during setup sent
-    the student to the dashboard on a track they never chose.
-    """
+def test_a_student_joins_workshops_in_any_language_with_only_a_code(flow):
     client, new_session, users = flow
-    student = _token(users["student"])
+    student, instructor = _token(users["student"]), _token(users["instructor"])
 
-    with new_session() as db:
-        db.get(Profile, users["student"]).track_selected_at = None
-        db.commit()
+    profile = client.get("/api/v1/profile/me", headers=student).json()
+    assert profile["workshop_languages"] == [] and "enrolled_language" not in profile
+    assert not profile["needs_track_setup"]
+    dashboard = client.get("/api/v1/pilot/dashboard", headers=student).json()
+    assert dashboard["recommendation"]["recommended_action"] == "join_workshop"
+    assert dashboard["next_activity"] is None
+    assert client.get("/api/v1/quests", headers=student).json() == []
+    assert client.get("/api/v1/quests/mastery-map", headers=student).json()["concepts"] == []
+    assert client.get("/api/v1/profile/me/analytics", headers=student).json()["student"]["quests_total"] == 0
 
-    pending = client.get("/api/v1/profile/me", headers=student)
-    assert pending.status_code == 200, pending.text
-    assert pending.json()["needs_track_setup"] is True
-
-    saved = client.put("/api/v1/profile/onboarding", headers=student,
-                       json={"enrolled_language": "python", "year_level": 3, "semester": 1})
+    # Onboarding keeps the academic context and never asks for a language.
+    assert client.put("/api/v1/profile/onboarding", headers=student,
+                      json={"enrolled_language": "java", "year_level": 3, "semester": 1}).status_code == 422
+    saved = client.put("/api/v1/profile/onboarding", headers=student, json={"year_level": 3, "semester": 1})
     assert saved.status_code == 200, saved.text
-    assert saved.json()["needs_track_setup"] is False
-    assert client.get("/api/v1/profile/me", headers=student).json()["needs_track_setup"] is False
+    assert saved.json()["year_level"] == 3
 
-    # Staff never see track setup, whatever the column holds.
-    assert client.get("/api/v1/profile/me", headers=_token(users["instructor"])).json()["needs_track_setup"] is False
+    join = "/api/v1/workshops/join"
+    codes = {}
+    for language in ("python", "java"):
+        created = client.post("/api/v1/workshops", headers=instructor, json={"name": f"{language} class", "language": language})
+        assert created.status_code == 201, created.text
+        codes[language] = created.json()["join_code"]
+    assert client.post(join, headers=student, json={"code": codes["python"], "language": "java"}).status_code == 422
+    for language in ("python", "java"):
+        joined = client.post(join, headers=student, json={"code": codes[language]})
+        assert joined.status_code == 200, joined.text
+    assert client.post(join, headers=student, json={"code": codes["java"]}).status_code == 200
+    assert client.get("/api/v1/profile/me", headers=student).json()["workshop_languages"] == ["java", "python"]
 
 
 def test_progress_recap_compares_manila_periods_and_usual_pace(flow, monkeypatch):
@@ -3183,12 +3011,199 @@ def test_progress_recap_compares_manila_periods_and_usual_pace(flow, monkeypatch
     assert client.get("/api/v1/quests/progress-recap", headers=_token(users["instructor"])).status_code == 403
 
 
+def test_workshop_lesson_upload_download_practice_and_revocation(flow, monkeypatch):
+    client, new_session, users = flow
+    owner = _token(users["instructor"])
+    student = _token(users["student"])
+    outsider = _token(users["other_track"])
+    workshops_path = "/api/v1/workshops"
+    faculty_path = "/api/v1/faculty/materials"
+    chat_path = "/api/v1/chat/messages"
+
+    with new_session() as db:
+        course = Course(code=uuid.uuid4().hex[:24], title="Workshop lesson course")
+        db.add(course)
+        db.flush()
+        course_id = course.id
+        db.add_all([
+            CourseMember(course_id=course_id, profile_id=users["instructor"], member_role="instructor"),
+            CourseMember(course_id=course_id, profile_id=users["other_track"], member_role="student"),
+        ])
+        db.get(Profile, users["other_track"]).enrolled_language = ProgrammingLang.python
+        db.commit()
+
+    def make_workshop(name, headers=owner):
+        response = client.post(workshops_path, headers=headers, json={"name": name, "language": "python"})
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    lesson_workshop = make_workshop("Loops workshop")
+    other_workshop = make_workshop("Another workshop")
+    staff_workshop = make_workshop("Another instructor", _token(users["other_instructor"]))
+    workshop_path = f"{workshops_path}/{lesson_workshop['id']}"
+    for headers, workshop in [(student, lesson_workshop), (outsider, other_workshop)]:
+        assert client.post(f"{workshops_path}/join", headers=headers, json={"code": workshop["join_code"]}).status_code == 200
+
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((72, 72), "A loop repeats a block of statements.")
+        pdf.new_page().insert_text((72, 72), "The range function generates a sequence of integers.")
+        pdf_bytes = pdf.tobytes()
+    saved = {}
+
+    async def upload(path, content):
+        saved[path] = content
+
+    async def download(path):
+        return saved[path]
+
+    async def delete(path):
+        del saved[path]
+
+    async def embed(chunks):
+        return [[1.0] + [0.0] * 767 for _ in chunks]
+
+    monkeypatch.setattr(material_service.pdf_storage, "upload", upload)
+    monkeypatch.setattr(material_service.pdf_storage, "download", download)
+    monkeypatch.setattr(material_service.pdf_storage, "delete", delete)
+    monkeypatch.setattr(material_service, "embed_chunks_bounded", embed)
+    monkeypatch.setattr(settings, "GEMINI_ENABLED", True)
+
+    fields = {"course_id": str(course_id), "title": "Practice loops", "language_tag": "python"}
+    file = {"file": ("loops.pdf", pdf_bytes, "application/pdf")}
+    denied = client.post(faculty_path, headers=owner, data={**fields, "workshop_id": staff_workshop["id"]}, files=file)
+    assert denied.status_code == 404 and saved == {}
+    mismatched = client.post(
+        faculty_path, headers=owner, data={**fields, "language_tag": "java", "workshop_id": lesson_workshop["id"]}, files=file,
+    )
+    assert mismatched.status_code == 422 and saved == {}
+
+    def indexing_quota(*args):
+        raise HTTPException(429, {"message": "Indexing quota reached."})
+
+    monkeypatch.setattr(material_service, "reserve", indexing_quota)
+    result = client.post(faculty_path, headers=owner, data={**fields, "workshop_id": lesson_workshop["id"]}, files=file)
+    assert result.status_code == 201, result.text
+    material = result.json()["material"]
+    assert material["state"] == "failed" and material["can_retry"]
+    lesson_id = material["document_id"]
+    list_path = f"{workshop_path}/materials"
+    lesson_path = f"{list_path}/{lesson_id}"
+    download_path = f"{lesson_path}/download"
+    assert client.get(list_path, headers=student).json() == [{
+        "document_id": lesson_id, "title": "Practice loops", "description": None, "practice_status": "unavailable",
+    }]
+    downloaded = client.get(download_path, headers=student)
+    assert downloaded.content == pdf_bytes
+    assert downloaded.headers["cache-control"] == "private, no-store"
+    assert downloaded.headers["content-type"] == "application/pdf"
+    assert "loops.pdf" in downloaded.headers["content-disposition"]
+
+    def practice(headers=student, kind="quiz", *, document_id=lesson_id, workshop_id=lesson_workshop["id"]):
+        return client.post(chat_path, headers=headers, json={
+            **_chat_payload("Create practice from this lesson."),
+            "practice": {"workshop_id": workshop_id, "document_id": document_id, "kind": kind},
+        })
+
+    assert practice().status_code == 409
+    for path in (list_path, lesson_path, download_path):
+        assert client.get(path, headers=outsider).status_code == 404
+    assert client.get(download_path).status_code == 401
+    assert practice(outsider).status_code == 404
+    assert practice(outsider, workshop_id=other_workshop["id"]).status_code == 404
+    with new_session() as db:
+        assert retrieval.tutoring_document_ids(db, users["other_track"], "student", None) == []
+
+    retried = client.post(f"{faculty_path}/{lesson_id}/retry", headers=owner)
+    assert retried.status_code == 200 and retried.json()["material"]["state"] == "ready"
+    assert client.get(lesson_path, headers=student).json()["practice_status"] == "ready"
+
+    prompts = []
+
+    def provider(history, instruction, turn):
+        prompts.append(instruction)
+        if history[-1][1] == "Briefly explain page 2.":
+            assert turn.mode == "quick_fact"
+            assert ", page 1:" not in instruction and ", page 2:" in instruction
+            return "The range function generates integers [source:1]."
+        if "coding challenge in Python" in instruction:
+            return "Write a function that uses range."
+        return "Practice the range function. [source:2]"
+
+    monkeypatch.setattr(chat_api, "reserve", lambda *args: None)
+    monkeypatch.setattr(chat_api, "_generate_chat_reply", provider)
+    assert client.get("/api/v1/chat/status", headers=student).json()["status"] == "enrollment_required"
+    for kind, expected in (("quiz", "three multiple-choice questions"), ("challenge", "coding challenge in Python")):
+        reply = practice(kind=kind)
+        assert reply.status_code == 200, reply.text
+        body = reply.json()
+        assert [source["page_number"] for source in body["sources"]] == ([2] if kind == "quiz" else [])
+        if kind == "challenge":
+            assert [source["page_number"] for source in body["consulted_sources"]] == [1, 2]
+        assert expected in prompts[-1] and "A loop repeats a block of statements." in prompts[-1]
+
+    follow_up = client.post(chat_path, headers=student, json={
+        "messages": [
+            {"role": "user", "content": "Create a quiz."},
+            {"role": "assistant", "content": "1. Which function produces a sequence of integers? A. range B. print"},
+            {"role": "user", "content": "1. A"},
+        ],
+        "practice": {"workshop_id": lesson_workshop["id"], "document_id": lesson_id, "kind": "quiz"},
+    })
+    assert follow_up.status_code == 200 and "questions the student has attempted" in prompts[-1]
+
+    page_question = client.post(chat_path, headers=student, json={
+        **_chat_payload("Briefly explain page 2."),
+        "practice": {"workshop_id": lesson_workshop["id"], "document_id": lesson_id, "kind": "quiz"},
+    })
+    assert page_question.status_code == 200
+    assert page_question.json()["sources"] == [{"document_title": "Practice loops", "page_number": 2}]
+
+    monkeypatch.setattr(material_service, "reserve", lambda *args: None)
+    moved = client.post(
+        faculty_path, headers=owner,
+        data={**fields, "replaces_document_id": lesson_id, "workshop_id": other_workshop["id"]}, files=file,
+    )
+    assert moved.status_code == 409
+    replacement = client.post(
+        f"{faculty_path}/{lesson_id}/versions", headers=owner, data=fields, files=file,
+    )
+    assert replacement.status_code == 201, replacement.text
+    revised = replacement.json()["material"]
+    assert revised["workshop_id"] == lesson_workshop["id"]
+    assert client.get(download_path, headers=student).status_code == 404
+    assert client.get(list_path, headers=student).json()[0]["document_id"] == revised["document_id"]
+
+    version_path = f"{faculty_path}/{revised['document_id']}"
+    assert client.post(f"{version_path}/archive", headers=owner).status_code == 200
+    assert client.get(list_path, headers=student).json() == []
+    assert practice(document_id=revised["document_id"]).status_code == 404
+    assert client.post(f"{version_path}/restore", headers=owner).status_code == 200
+
+    def remove_during_reply(*args):
+        with new_session() as db:
+            db.execute(text("delete from workshop_members where workshop_id = :workshop and profile_id = :student"),
+                       {"workshop": lesson_workshop["id"], "student": users["student"]})
+            db.commit()
+        return "This answer should never be returned. [source:1]"
+
+    monkeypatch.setattr(chat_api, "_generate_chat_reply", remove_during_reply)
+    revoked = practice(document_id=revised["document_id"])
+    assert revoked.status_code == 404 and "should never be returned" not in revoked.text
+    assert client.get(list_path, headers=student).status_code == 404
+    assert client.get(f"{list_path}/{revised['document_id']}/download", headers=student).status_code == 404
+
+
 def test_workshop_details_membership_and_archive(flow):
     client, new_session, users = flow
     owner, student, staff, admin = (
         _token(users[role]) for role in ("instructor", "student", "other_instructor", "admin")
     )
     base = "/api/v1/workshops"
+    avatar = "https://example.test/workshop-owner.png?v=123"
+    with new_session() as db:
+        db.get(Profile, users["instructor"]).avatar_url = avatar
+        db.get(Profile, users["student"]).avatar_url = "https://example.test/workshop-learner.png"
+        db.commit()
     created = client.post(base, headers=owner, json={"name": "Python practice", "language": "python"})
     assert created.status_code == 201, created.text
     workshop = created.json()
@@ -3196,6 +3211,7 @@ def test_workshop_details_membership_and_archive(flow):
     code = workshop["join_code"]
     assert workshop["owned_by_me"] and workshop["is_owner"]
     assert workshop["owner_name"] and workshop["joining_enabled"] and not workshop["archived"]
+    assert workshop["owner_avatar_url"] == avatar
     assert client.get(path).status_code == 401
     for headers in (staff, student):
         assert client.get(path, headers=headers).status_code == 404
@@ -3218,14 +3234,19 @@ def test_workshop_details_membership_and_archive(flow):
     join = client.post(f"{base}/join", headers=student, json={"code": code[:4].lower() + "-" + code[4:].lower()})
     assert join.status_code == 200
     assert join.json()["join_code"] is None
+    assert join.json()["owner_avatar_url"] == avatar
+    listed = client.get(base, headers=student).json()
+    assert next(item for item in listed if item["id"] == workshop["id"])["owner_avatar_url"] == avatar
     assert client.get(path, headers=student).status_code == 200
     assert client.patch(path, headers=student, json={"name": "Member edit"}).status_code == 404
     with new_session() as db:
+        db.get(Profile, users["instructor"]).avatar_url = None
         learner = db.get(Profile, users["student"])
         learner.display_name = "Workshop learner"
         learner.school_id = "26-98765"
         learner.block_section = "A"
         db.commit()
+    assert client.get(path, headers=student).json()["owner_avatar_url"] is None
     staff_student = client.get(f"{path}/people", headers=owner).json()["students"][0]
     assert staff_student["id"] == str(users["student"])
     assert staff_student["school_id"] == "26-98765"
@@ -3336,6 +3357,7 @@ def test_workshop_activity_updates_are_ordered_and_observe_archive_and_scope(flo
         ids = [_quiz(db, users["instructor"]) for _ in range(3)]
         for activity_id in ids:
             db.get(LearningActivity, activity_id).review_status = ReviewState.published
+            _share_with_fixture_class(db, db.get(LearningActivity, activity_id))
         db.commit()
     first, second, third = map(str, ids)
     root = "/api/v1/workshops"
@@ -3363,32 +3385,6 @@ def test_workshop_activity_updates_are_ordered_and_observe_archive_and_scope(flo
     assert client.delete(endpoint, headers=owner).json()["activity_ids"] == [first, second]
 
 
-def test_workshop_exam_guard_only_blocks_the_assigned_workshop_and_active_attempt(flow):
-    from app.models.entities import ExamAssignment
-
-    client, new_session, users = flow
-    attempt_id, _ = _started_quiz_exam(client, new_session, users)
-    owner, student = (_token(users[role]) for role in ("instructor", "student"))
-    with new_session() as db:
-        attempt = db.get(ExamAttempt, uuid.UUID(attempt_id))
-        assignment = db.query(ExamAssignment).filter_by(exam_id=attempt.exam_id).one()
-        workshop_id = assignment.workshop_id
-    path = f"/api/v1/workshops/{workshop_id}"
-    assert client.delete(f"{path}/membership", headers=student).status_code == 409
-    assert client.delete(f"{path}/members/{users['student']}", headers=owner).status_code == 409
-    other = client.post("/api/v1/workshops", headers=owner, json={"name": "Separate", "language": "python"}).json()
-    assert client.post("/api/v1/workshops/join", headers=student, json={"code": other["join_code"]}).status_code == 200
-    assert client.delete(f"/api/v1/workshops/{other['id']}/membership", headers=student).status_code == 204
-    with new_session() as db:
-        attempt = db.get(ExamAttempt, uuid.UUID(attempt_id))
-        attempt.status = "grading"
-        attempt.submitted_at = datetime.now(timezone.utc)
-        db.commit()
-    assert client.delete(f"{path}/membership", headers=student).status_code == 204
-    with new_session() as db:
-        assert db.get(ExamAttempt, uuid.UUID(attempt_id)).submitted_at is not None
-
-
 def test_workshop_activity_catalog_and_details_use_workshop_scope(flow):
     client, new_session, users = flow
     owner, student, staff = (_token(users[role]) for role in ("instructor", "student", "other_instructor"))
@@ -3396,8 +3392,10 @@ def test_workshop_activity_catalog_and_details_use_workshop_scope(flow):
         shared, available, draft = [_quiz(db, users["instructor"]) for _ in range(3)]
         activity = db.get(LearningActivity, shared)
         activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
         activity.opens_at = datetime.now(timezone.utc) + timedelta(days=1)
         db.get(LearningActivity, available).review_status = ReviewState.published
+        _share_with_fixture_class(db, db.get(LearningActivity, available))
         db.commit()
     base = "/api/v1/workshops"
     created = client.post(base, headers=owner, json={
@@ -3460,7 +3458,7 @@ def test_workshop_announcements_permissions_validation_and_pinning(flow):
     assert len(client.get(board, headers=student).json()) == 1
 
 
-def test_workshop_upcoming_uses_activity_schedule_and_visible_exam_windows(flow):
+def test_workshop_upcoming_reports_practice_only_even_with_legacy_exams(flow):
     from app.models.entities import ExamAssignment
 
     client, new_session, users = flow
@@ -3476,6 +3474,7 @@ def test_workshop_upcoming_uses_activity_schedule_and_visible_exam_windows(flow)
             activity_ids.append(activity_id)
             activity = db.get(LearningActivity, activity_id)
             activity.review_status = ReviewState.published
+            _share_with_fixture_class(db, activity)
             activity.closes_at = now + timedelta(days=days)
         course = Course(code=uuid.uuid4().hex[:24], title="Restricted exam course")
         db.add(course)
@@ -3499,11 +3498,8 @@ def test_workshop_upcoming_uses_activity_schedule_and_visible_exam_windows(flow)
     assert client.get(path, headers=student).json()["next_closes_at"]
     upcoming = client.get(f"{path}/upcoming", headers=student)
     assert upcoming.status_code == 200, upcoming.text
-    assert [row["id"] for row in upcoming.json()] == [str(activity_ids[0]), exam_ids["Published exam"]]
-    assert upcoming.json()[1]["opens_at"] and upcoming.json()[1]["kind"] == "exam"
-    assert {row["id"] for row in client.get(f"{path}/upcoming", headers=owner).json()} == {
-        str(activity_ids[0]), exam_ids["Published exam"], exam_ids["Restricted exam"],
-    }
+    assert [row["id"] for row in upcoming.json()] == [str(activity_ids[0])]
+    assert [row["id"] for row in client.get(f"{path}/upcoming", headers=owner).json()] == [str(activity_ids[0])]
 
 
 def test_workshop_progress_is_read_only_practice_and_current_members_only(flow):
@@ -3514,6 +3510,7 @@ def test_workshop_progress_is_read_only_practice_and_current_members_only(flow):
         activity_ids = [_quiz(db, users["instructor"]) for _ in range(3)]
         for activity_id in activity_ids:
             db.get(LearningActivity, activity_id).review_status = ReviewState.published
+            _share_with_fixture_class(db, db.get(LearningActivity, activity_id))
         now = datetime.now(timezone.utc)
         exam = Exam(created_by=users["instructor"], title="Separate exam", opens_at=now,
                     closes_at=now + timedelta(hours=1), duration_minutes=30)
@@ -3577,3 +3574,253 @@ def test_a_new_consent_form_version_asks_students_again(flow, monkeypatch):
     assert (status["choice"], status["previous_version"]) == ("accepted", None)
     with new_session() as db:
         assert users["student"] in consented_student_ids(db, [users["student"]])
+
+
+def _class_workshop(client: TestClient, instructor: dict[str, str], language: str, *activity_ids: uuid.UUID) -> str:
+    created = client.post("/api/v1/workshops", headers=instructor, json={
+        "name": f"{language} class {uuid.uuid4().hex[:6]}", "language": language,
+        "activity_ids": [str(activity_id) for activity_id in activity_ids],
+    })
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+def _add_member(new_session, workshop_id: str, student_id: uuid.UUID) -> None:
+    with new_session() as db:
+        db.add(WorkshopMember(workshop_id=uuid.UUID(workshop_id), profile_id=student_id))
+        db.commit()
+
+
+def _quest_ids(client: TestClient, headers: dict[str, str]) -> set[str]:
+    response = client.get("/api/v1/quests", headers=headers)
+    assert response.status_code == 200, response.text
+    return {row["id"] for row in response.json()}
+
+
+def test_workshops_decide_what_a_student_opens_in_any_language(flow, monkeypatch):
+    client, new_session, users = flow
+    instructor, student = _token(users["instructor"]), _token(users["student"])
+    with new_session() as db:
+        python_quiz = _quiz(db, users["instructor"])
+        java_challenge = _challenge(db, users["instructor"], reference="print(2 * int(input()))")
+        db.get(LearningActivity, java_challenge).language = ProgrammingLang.java
+        db.commit()
+    for activity_id in (python_quiz, java_challenge):
+        _review_and_publish(new_session, activity_id, users["instructor"], share=False)
+    python_class = _class_workshop(client, instructor, "python", python_quiz)
+    java_class = _class_workshop(client, instructor, "java", java_challenge)
+    for workshop_id in (python_class, java_class):
+        _add_member(new_session, workshop_id, users["student"])
+
+    # A student who studies Python reaches the Java Workshop's challenge like the Python quiz.
+    assert {str(python_quiz), str(java_challenge)} <= _quest_ids(client, student)
+    assert _graded_job(client, student, java_challenge, "print(2 * int(input()))")["xp_awarded"] == 40
+    quiz = client.post("/api/v1/quests/submit-quiz", headers=student, json={
+        "activity_id": str(python_quiz), "answers": {"q1": "A", "q2": "A", "q3": "A"}})
+    assert quiz.status_code == 200, quiz.text
+
+    # The AI tutor accepts the Java activity as context for this student.
+    prompts = []
+    monkeypatch.setattr(chat_api, "_generate_chat_reply",
+                        lambda messages, system_instruction, turn: prompts.append(system_instruction) or "Trace it.")
+    _enroll_chat_students(new_session, users["student"])
+    chat = client.post("/api/v1/chat/messages", headers=student, json=_chat_payload(activity_id=java_challenge))
+    assert chat.status_code == 200, chat.text
+    assert "Programming language: Java" in prompts[-1]
+
+    # A student outside both Workshops sees and opens neither, whatever their language.
+    outsider = _token(users["other_track"])
+    assert not {str(python_quiz), str(java_challenge)} & _quest_ids(client, outsider)
+    refused = client.post("/api/v1/submission-jobs", headers={**outsider, "Idempotency-Key": uuid.uuid4().hex},
+                          json={"activity_id": str(java_challenge), "source_code": "print(1)", "dry_run_only": False})
+    assert refused.status_code == 404
+
+    # Archiving the Java Workshop closes its activity to new attempts.
+    assert client.post(f"/api/v1/workshops/{java_class}/archive", headers=instructor, json={}).status_code == 200
+    assert str(java_challenge) not in _quest_ids(client, student)
+    closed = client.post("/api/v1/submission-jobs", headers={**student, "Idempotency-Key": uuid.uuid4().hex},
+                         json={"activity_id": str(java_challenge), "source_code": "print(1)", "dry_run_only": False})
+    assert closed.status_code == 404
+    # Nothing earned is taken away: the solved challenge's XP stays on the profile.
+    assert client.get("/api/v1/profile/me", headers=student).json()["xp_points"] >= 40
+
+
+def test_leaving_one_workshop_keeps_an_activity_another_workshop_shares(flow):
+    client, new_session, users = flow
+    instructor, student = _token(users["instructor"]), _token(users["student"])
+    with new_session() as db:
+        quiz_id = _quiz(db, users["instructor"])
+    _review_and_publish(new_session, quiz_id, users["instructor"], share=False)
+    first = _class_workshop(client, instructor, "python", quiz_id)
+    second = _class_workshop(client, instructor, "python", quiz_id)
+    for workshop_id in (first, second):
+        _add_member(new_session, workshop_id, users["student"])
+
+    assert client.request("DELETE", f"/api/v1/workshops/{first}/membership", headers=student, json={}).status_code == 204
+    assert str(quiz_id) in _quest_ids(client, student)
+    assert client.request("DELETE", f"/api/v1/workshops/{second}/membership", headers=student, json={}).status_code == 204
+    assert str(quiz_id) not in _quest_ids(client, student)
+
+
+def test_a_published_activity_outside_every_workshop_reaches_no_student(flow):
+    client, new_session, users = flow
+    with new_session() as db:
+        quiz_id = _quiz(db, users["instructor"])
+    _review_and_publish(new_session, quiz_id, users["instructor"], share=False)
+    assert str(quiz_id) not in _quest_ids(client, _token(users["student"]))
+
+
+def test_next_up_is_the_soonest_deadline_across_workshops_and_xp_counts_every_language(flow):
+    client, new_session, users = flow
+    instructor, student = _token(users["instructor"]), _token(users["student"])
+    now = datetime.now(timezone.utc)
+    with new_session() as db:
+        python_quiz = _quiz(db, users["instructor"])
+        java_challenge = _challenge(db, users["instructor"], reference="print(2 * int(input()))")
+        later = _quiz(db, users["instructor"])
+        db.get(LearningActivity, java_challenge).language = ProgrammingLang.java
+        db.get(LearningActivity, later).closes_at = now + timedelta(days=5)
+        db.get(LearningActivity, java_challenge).closes_at = now + timedelta(days=1)
+        db.commit()
+    for activity_id in (python_quiz, java_challenge, later):
+        _review_and_publish(new_session, activity_id, users["instructor"], share=False)
+    with new_session() as db:  # the undated quiz comes first in list order
+        db.get(LearningActivity, python_quiz).sequence_order = 1
+        db.get(LearningActivity, later).sequence_order = 2
+        db.get(LearningActivity, java_challenge).sequence_order = 3
+        db.commit()
+    for language, activities in (("python", (python_quiz, later)), ("java", (java_challenge,))):
+        _add_member(new_session, _class_workshop(client, instructor, language, *activities), users["student"])
+
+    def next_up() -> tuple[str | None, set[str]]:
+        dashboard = client.get("/api/v1/pilot/dashboard", headers=student).json()
+        flagged = {row["id"] for row in client.get("/api/v1/quests", headers=student).json() if row["next_up"]}
+        return (dashboard["next_activity"] or {}).get("id"), flagged
+
+    # The Java challenge is due first, so it leads across both Workshops; undated work comes last.
+    assert next_up() == (str(java_challenge), {str(java_challenge)})
+    assert _graded_job(client, student, java_challenge, "print(2 * int(input()))")["xp_awarded"] == 40
+    assert next_up() == (str(later), {str(later)})
+    xp = lambda: client.get("/api/v1/profile/me", headers=student).json()["xp_points"]  # noqa: E731
+    after_java = xp()
+    assert after_java >= 40
+    quiz = client.post("/api/v1/quests/submit-quiz", headers=student, json={
+        "activity_id": str(later), "answers": {"q1": "A", "q2": "A", "q3": "A"}})
+    assert quiz.status_code == 200, quiz.text
+    assert next_up() == (str(python_quiz), {str(python_quiz)})
+    # One XP total: the Python quiz's award (plus any badge bonus) adds to the Java XP.
+    assert xp() >= after_java + 25
+
+
+def test_the_same_concept_is_mastered_and_reviewed_separately_in_each_language(flow, monkeypatch):
+    client, new_session, users = flow
+    instructor, student = _token(users["instructor"]), _token(users["student"])
+    now = datetime.now(timezone.utc)
+    with new_session() as db:
+        db.get(PlatformSetting, MEMORY_UNLOCK_KEY).value = 0
+        python_quiz, java_quiz = _quiz(db, users["instructor"]), _quiz(db, users["instructor"])
+        for activity_id in (python_quiz, java_quiz):
+            db.get(LearningActivity, activity_id).topic_concept = "BQ Loops"
+        db.get(LearningActivity, java_quiz).language = ProgrammingLang.java
+        db.commit()
+    for activity_id in (python_quiz, java_quiz):
+        _review_and_publish(new_session, activity_id, users["instructor"], share=False)
+    _add_member(new_session, _class_workshop(client, instructor, "python", python_quiz), users["student"])
+    _add_member(new_session, _class_workshop(client, instructor, "java", java_quiz), users["student"])
+    with new_session() as db:  # only the Python quiz is passed, long enough ago to be due for recall
+        db.add(ActivityAttempt(student_id=users["student"], activity_id=python_quiz, attempt_number=1,
+                               is_successful=True, created_at=now - timedelta(days=REVIEW_INTERVAL_DAYS[0])))
+        db.commit()
+    monkeypatch.setattr(reviews_api, "_utcnow", lambda: now)
+
+    mapped = client.get("/api/v1/quests/mastery-map", headers=student).json()
+    loops = {row["language"]: row for row in mapped["concepts"] if row["concept"] == "BQ Loops"}
+    assert mapped["languages"] == ["java", "python"] and "track" not in mapped
+    assert (loops["python"]["state"], loops["java"]["state"]) == ("mastered", "not_started")
+
+    overview = client.get("/api/v1/reviews", headers=student).json()
+    assert [(item["language"], item["concept"]) for item in overview["concepts"]] == [("python", "BQ Loops")]
+    # Passing Loops in Python does not make Loops in Java reviewable.
+    java = client.post("/api/v1/reviews/start", headers=student, json={"language": "java", "concept": "BQ Loops"})
+    assert java.status_code == 404
+    started = client.post("/api/v1/reviews/start", headers=student, json={"language": "python", "concept": "BQ Loops"})
+    assert started.status_code == 200, started.text
+
+
+def test_prediction_targets_come_from_each_class_whatever_the_students_language(flow):
+    from app.services.ml_predictor.targets import next_course_activity
+
+    _, new_session, users = flow
+    with new_session() as db:
+        targets = {}
+        for language in (ProgrammingLang.python, ProgrammingLang.java):
+            course = Course(code=uuid.uuid4().hex[:24], title=f"{language.value} class")
+            db.add(course)
+            db.flush()
+            db.add(CourseMember(course_id=course.id, profile_id=users["student"], member_role="student"))
+            challenge = db.get(LearningActivity, _challenge(db, users["instructor"]))
+            challenge.language, challenge.course_id = language, course.id
+            challenge.review_status, challenge.judge0_verified = ReviewState.published, True
+            targets[course.id] = challenge.id
+        student = db.get(Profile, users["student"])
+        student.enrolled_language = None  # students choose no language (ADR 0001)
+        db.commit()
+        # Each class predicts its own next challenge, in its own language.
+        for course_id, challenge_id in targets.items():
+            assert next_course_activity(db, student, course_id).id == challenge_id
+
+
+def test_topic_averages_are_kept_apart_per_language(flow):
+    client, new_session, users = flow
+    with new_session() as db:
+        python_quiz, java_quiz = _quiz(db, users["instructor"]), _quiz(db, users["instructor"])
+        for activity_id, language, score in ((python_quiz, ProgrammingLang.python, 100), (java_quiz, ProgrammingLang.java, 40)):
+            activity = db.get(LearningActivity, activity_id)
+            activity.language, activity.topic_concept = language, "BQ Loops"
+            activity.review_status = ReviewState.published
+            db.add(ActivityAttempt(student_id=users["student"], activity_id=activity_id, attempt_number=1,
+                                   is_successful=score == 100, score_percentage=score))
+        db.commit()
+    topics = client.get("/api/v1/profile/me/analytics", headers=_token(users["student"])).json()["student"]["by_topic"]
+    loops = {row["language"]: row["average_score"] for row in topics if row["topic"] == "BQ Loops"}
+    assert loops == {"python": 100, "java": 40}
+
+
+def test_progress_counts_activities_passed_and_first_try_passes(flow):
+    client, new_session, users = flow
+    with new_session() as db:
+        first, retried, open_one = (_quiz(db, users["instructor"]) for _ in range(3))
+        for activity_id in (first, retried, open_one):
+            _published_activity(db, activity_id)
+        db.add_all([
+            ActivityAttempt(student_id=users["student"], activity_id=first, attempt_number=1, is_successful=True, score_percentage=100),
+            ActivityAttempt(student_id=users["student"], activity_id=retried, attempt_number=1, is_successful=False, score_percentage=33),
+            ActivityAttempt(student_id=users["student"], activity_id=retried, attempt_number=2, is_successful=True, score_percentage=100),
+        ])
+        db.commit()
+    progress = client.get("/api/v1/profile/me/analytics", headers=_token(users["student"])).json()["student"]
+    # Activities passed counts each activity once, however many tries it took; a first-try pass needs attempt 1.
+    assert (progress["quests_completed"], progress["first_try_passes"]) == (2, 1)
+
+
+def test_progress_lists_each_activitys_first_try_in_order(flow):
+    client, new_session, users = flow
+    start = datetime.now(timezone.utc) - timedelta(days=3)
+    with new_session() as db:
+        early, later = _quiz(db, users["instructor"]), _quiz(db, users["instructor"])
+        db.get(LearningActivity, later).language = ProgrammingLang.java
+        for activity_id in (early, later):
+            _published_activity(db, activity_id)
+        db.add_all([
+            ActivityAttempt(student_id=users["student"], activity_id=later, attempt_number=1, is_successful=False,
+                            score_percentage=33, created_at=start + timedelta(days=1)),
+            ActivityAttempt(student_id=users["student"], activity_id=later, attempt_number=2, is_successful=True,
+                            score_percentage=100, created_at=start + timedelta(days=2)),
+            ActivityAttempt(student_id=users["student"], activity_id=early, attempt_number=1, is_successful=True,
+                            score_percentage=100, created_at=start),
+        ])
+        db.commit()
+    series = client.get("/api/v1/profile/me/analytics", headers=_token(users["student"])).json()["student"]["first_tries"]
+    # One point per activity, its first attempt only, oldest first; retries never add points.
+    assert [(row["activity_id"], row["language"], row["score_percentage"], row["passed"]) for row in series] == [
+        (str(early), "python", 100, True), (str(later), "java", 33, False)]

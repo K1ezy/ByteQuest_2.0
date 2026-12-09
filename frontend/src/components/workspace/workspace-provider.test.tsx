@@ -6,7 +6,7 @@ import { MenuPositionSetting } from "@/components/workspace/dockable-navigation"
 import { authReturnTo, questRedirect } from "@/lib/navigation";
 import type { Profile } from "@/lib/types";
 
-const route = vi.hoisted(() => ({ path: "/admin/courses", search: "" }));
+const route = vi.hoisted(() => ({ path: "/admin/accounts", search: "" }));
 vi.mock("next/navigation", () => ({
   usePathname: () => route.path,
   useSearchParams: () => new URLSearchParams(route.search),
@@ -14,19 +14,19 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/components/chat/chat-shell", () => ({ ChatShell: () => null }));
 vi.mock("@/hooks/use-sign-out", () => ({ useSignOut: () => ({ signOut: vi.fn() }) }));
 
-const admin = { id: "admin-a", role: "admin", enrolled_language: "python" } as Profile;
+const admin = { id: "admin-a", role: "admin", workshop_languages: ["python"] } as Profile;
 const student = { ...admin, id: "student-b", role: "student" } as Profile;
-afterEach(() => { cleanup(); route.path = "/admin/courses"; route.search = ""; });
+afterEach(() => { cleanup(); route.path = "/admin/accounts"; route.search = ""; });
 
 it("renders the role's destinations once, with the current page marked", () => {
   const view = render(<AppShell profile={admin}><p>Course screen</p></AppShell>);
   // One navigation landmark serves as the desktop sidebar and the phone tab bar.
   const navigation = screen.getByRole("navigation", { name: "Administrator navigation" });
-  expect(within(navigation).getAllByRole("link")).toHaveLength(5);
-  const target = within(navigation).getByRole("link", { name: /^Course & Instructor Management/ });
+  expect(within(navigation).getAllByRole("link")).toHaveLength(3);
+  const target = within(navigation).getByRole("link", { name: /^User & Role Management/ });
   expect(target.getAttribute("aria-current")).toBe("page");
-  expect(within(target).getByText("Courses")).toBeTruthy();
-  expect(screen.queryByRole("link", { name: /Quest Map/ })).toBeNull();
+  expect(within(target).getByText("Users")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /Quest Map|Course & Instructor Management|Instructor Workspace/ })).toBeNull();
   // The rail is the only navigation: no separate Menu toggle or drawer repeats it.
   expect(screen.queryByRole("button", { name: "Menu" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -76,7 +76,7 @@ it("opens the account menu and closes it on Escape or a tap outside", () => {
   expect(trigger.getAttribute("aria-expanded")).toBe("true");
   const panel = screen.getByRole("region", { name: "Account" });
   expect(within(panel).getByRole("link", { name: "Profile" }).getAttribute("href")).toBe("/profile");
-  expect(within(panel).getByText("PYTHON")).toBeTruthy();
+  expect(within(panel).getByText("Python")).toBeTruthy();
   fireEvent.keyDown(document, { key: "Escape" });
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(trigger);
@@ -88,6 +88,8 @@ it("opens the account menu and closes it on Escape or a tap outside", () => {
 
 it("keeps exam return paths internal and role appropriate", () => {
   expect(authReturnTo(student, "/exams/exam-id?resume=1")).toBe("/exams/exam-id?resume=1");
+  expect(authReturnTo(student, "/quests?category=exams")).toBe("/quests?category=exams");
+  expect(authReturnTo(admin, "/quests?category=exams")).toBeNull();
   expect(authReturnTo(admin, "/exams/exam-id")).toBeNull();
   expect(authReturnTo(student, "//example.test")).toBeNull();
   expect(authReturnTo(student, "/admin")).toBeNull();
@@ -97,7 +99,7 @@ it("keeps exam return paths internal and role appropriate", () => {
 });
 
 it("resolves legacy role links and retains workshop filters", () => {
-  for (const [role, target] of [["student", "/quests"], ["instructor", "/instructor"], ["admin", "/admin/teaching"]] as const) {
+  for (const [role, target] of [["student", "/quests"], ["instructor", "/instructor"], ["admin", "/admin"]] as const) {
     expect(questRedirect(new URLSearchParams("view=faculty"), role)).toBe(target);
   }
   expect(questRedirect(new URLSearchParams("group=one&category=code-challenge"))).toBe("/workshops?group=one&category=code-challenge");
@@ -122,5 +124,5 @@ it("returns a focus page to the filtered list it was opened from", () => {
   expect(screen.getByRole("link", { name: "Back to Workshops" }).getAttribute("href")).toBe("/workshops/w-1/activities");
   route.path = "/exams/exam-1";
   view.rerender(<AppShell profile={student}><p>Exam</p></AppShell>);
-  expect(screen.getByRole("link", { name: "Back to Exams" }).getAttribute("href")).toBe("/exams");
+  expect(screen.getByRole("link", { name: "Back to Exams" }).getAttribute("href")).toBe("/quests?category=exams");
 });

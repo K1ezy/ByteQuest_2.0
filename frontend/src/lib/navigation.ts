@@ -1,6 +1,8 @@
 import type { InstructorIconName } from "@/components/instructor/course-ui";
 import type { Profile } from "@/lib/types";
 
+export const studentExamsHref = "/quests?category=exams";
+
 export const roleLabels = { student: "Student", instructor: "Instructor", admin: "Administrator" };
 
 /**
@@ -10,12 +12,13 @@ export const roleLabels = { student: "Student", instructor: "Instructor", admin:
 export const instructorNavigation = [
   { title: "Teach", links: [
     ["Dashboard", "/instructor", "home"], ["Activities", "/instructor/activities", "code"],
-    ["Workshops", "/workshops", "users"], ["Review drafts", "/instructor/review", "check"],
+    ["Workshops", "/workshops", "users"],
     ["Materials", "/instructor/materials", "file"],
-    ["Exams", "/instructor/exams", "clipboard"], ["Announcements", "/instructor/announcements", "bell"],
+    ["Announcements", "/instructor/announcements", "bell"],
   ] },
   { title: "Students", links: [
-    ["Progress", "/instructor/performance", "users"],
+    ["Performance and Predictions", "/instructor/predictions", "chart"],
+    ["Student Progress", "/instructor/performance", "users"],
     ["Gradebook", "/instructor/performance#instructor-gradebook", "table"],
   ] },
   { title: "Insights", links: [
@@ -36,16 +39,15 @@ const instructorLabel = (href: string) => instructorLinks.find(([, path]) => pat
  */
 export const primaryNavigation: Record<Profile["role"], readonly (readonly [string, string, string])[]> = {
   student: [
-    ["/dashboard", "Dashboard", "Home"], ["/quests", "Quest Map", "Quests"], ["/exams", "Exams", "Exams"],
-    ["/workshops", "Workshops", "Workshops"], ["/leaderboard", "Leaderboard", "Ranks"],
+    ["/dashboard", "Dashboard", "Home"], ["/quests", "Quest Map", "Quests"],
+    ["/workshops", "Workshops", "Workshops"],
   ],
   // Four tabs leave room for More, which opens the full instructor menu.
-  instructor: ["/instructor", "/instructor/activities", "/instructor/performance", "/instructor/exams"]
+  instructor: ["/instructor", "/instructor/activities", "/instructor/predictions", "/instructor/performance"]
     .map((href) => [href, instructorLabel(href), instructorLabel(href)] as const),
   admin: [
-    ["/admin", "System Overview", "Overview"], ["/admin/courses", "Course & Instructor Management", "Courses"],
+    ["/admin", "System Overview", "Overview"],
     ["/admin/accounts", "User & Role Management", "Users"], ["/admin/activities", "Content & Track Repository", "Content"],
-    ["/admin/teaching", "Instructor Workspace", "Teaching"],
   ],
 };
 
@@ -55,6 +57,7 @@ export const belongsTo = (path: string, root: string) => path === root || path.s
 export function withCourse(href: string, courseId: string | null) {
   if (!courseId) return href;
   const [path, hash] = href.split("#");
+  if (path.split("?")[0] === "/instructor/predictions") return href;
   return path + (path.includes("?") ? "&" : "?") + "course=" + encodeURIComponent(courseId) + (hash ? "#" + hash : "");
 }
 
@@ -89,18 +92,20 @@ export function authReturnTo(profile: Profile, value: string | null): string | n
   }
   if (!canOpenPath(profile.role, url.pathname)) return null;
   const roots = [...primaryNavigation[profile.role].map(([path]) => path), "/profile", "/account", "/chat", "/workshops"];
-  if (profile.role === "student") roots.push("/arena", "/quiz", "/submissions", "/reviews");
+  if (profile.role === "student") roots.push("/arena", "/quiz", "/submissions", "/reviews", "/leaderboard", "/exams");
   return roots.some((path) => belongsTo(url.pathname, path)) ? url.pathname + url.search + url.hash : null;
 }
 
 export function questRedirect(params: URLSearchParams, role?: Profile["role"]): string | null {
   const view = params.get("view");
+  if (role === "student" && view === "map") return "/profile?tab=mastery";
+  if (role === "student" && view === "leaderboard") return "/profile?tab=rankings";
   const fixed: Record<string, string> = {
     leaderboard: "/leaderboard", journey: "/dashboard", "activity-hub": "/workshops",
     accessibility: "/account/accessibility",
   };
   const target = view === "faculty" && role
-    ? ({ student: "/quests", instructor: "/instructor", admin: "/admin/teaching" })[role]
+    ? ({ student: "/quests", instructor: "/instructor", admin: "/admin" })[role]
     : view && Object.hasOwn(fixed, view) ? fixed[view] : params.has("group") ? "/workshops" : null;
   if (!target) return null;
   const query = new URLSearchParams(params);
@@ -119,9 +124,9 @@ export function pageLabel(path: string): string {
   if (belongsTo(path, "/instructor/activities") && label === "analysis") return "Activity Analysis";
   if (belongsTo(path, "/instructor/activities") && label !== "activities") return "Activity Editor";
   if (belongsTo(path, "/arena")) return "Coding Arena";
-  if (belongsTo(path, "/quiz")) return "Concept Check";
+  if (belongsTo(path, "/quiz")) return "Concept check quiz";
   if (belongsTo(path, "/exams")) return "Exam";
-  const labels: Record<string, string> = { ml: "Model evaluation", review: "Review drafts", research: "Research Participation", chat: "Chat Assistant", preview: "Student Preview", studio: "Authoring Studio", onboarding: "Learning Track", assignments: "Course access" };
+  const labels: Record<string, string> = { ml: "Model evaluation", review: "Review drafts", research: "Research Participation", chat: "Chat Assistant", preview: "Student Preview", studio: "Authoring Studio", onboarding: "Sign in", assignments: "Course access" };
   if (belongsTo(path, "/submissions")) return "Submission Status";
   return labels[label] ?? (label.charAt(0).toUpperCase() + label.slice(1));
 }

@@ -8,11 +8,13 @@ import { useShellProfile } from "@/components/app-shell";
 import { InstructorIcon, PageHeader } from "@/components/instructor/course-ui";
 import { UserAvatar } from "@/components/user-avatar";
 import { Button, useApi } from "@/components/workspace/ui";
-import { ApiError, apiRequest } from "@/lib/api";
+import { apiRequest } from "@/lib/api";
+import { reachableServiceUrl } from "@/lib/network";
+import { publishProfileUpdate } from "@/lib/profile-events";
 import { roleLabels } from "@/lib/navigation";
 import type { Workshop } from "@/lib/types";
 import { classroomSummary, readClassroomDetails, WorkshopClassroomFields } from "./workshop-classroom-details";
-import { WorkshopBanner, WorkshopDialog, WorkshopError, WorkshopForm, workshopDateTime, workshopLanguages } from "./workshop-ui";
+import { languageList, WorkshopBanner, WorkshopDialog, WorkshopError, WorkshopForm, workshopDateTime, workshopLanguages } from "./workshop-ui";
 
 function WorkshopGrid({ archived }: { archived: boolean }) {
   const { role } = useShellProfile();
@@ -40,9 +42,15 @@ function WorkshopGrid({ archived }: { archived: boolean }) {
       {rows.map((item, index) => {
         const classroom = classroomSummary(item);
         return <Link href={`/workshops/${item.id}`} className="workshop-card" key={item.id}>
-          <WorkshopBanner language={item.language} eager={index === 0}>
-            <span className="workshop-language">{workshopLanguages[item.language]}</span>
-          </WorkshopBanner>
+          <div className="workshop-card-cover">
+            <WorkshopBanner language={item.language} coverImage={item.cover_image} eager={index === 0}>
+              <span className="workshop-language">{workshopLanguages[item.language]}</span>
+            </WorkshopBanner>
+            <span className="workshop-card-avatar" aria-hidden="true">
+              <UserAvatar seed={item.owner_name} name={item.owner_name} loading="lazy"
+                url={item.owner_avatar_url ? reachableServiceUrl(item.owner_avatar_url) : null} />
+            </span>
+          </div>
           <div className="workshop-card-copy">
             <h3>{item.name}</h3>
             <p>{item.owner_name}</p>
@@ -82,12 +90,11 @@ function CreateWorkshop({ close }: { close: () => void }) {
         <legend>Programming language</legend>
         <div>
           {Object.entries(workshopLanguages).map(([id, label]) => <label key={id}>
-            <input type="radio" name="language" value={id} required
-              defaultChecked={profile.role === "student" && id === profile.enrolled_language} />
+            <input type="radio" name="language" value={id} required />
             {label}
           </label>)}
         </div>
-        <small id="workshop-create-track-help">Students on this track can join and open the shared activities.</small>
+        <small id="workshop-create-track-help">Students who join with the code can open the shared activities.</small>
       </fieldset>
       <WorkshopClassroomFields />
     </WorkshopForm>
@@ -99,7 +106,6 @@ export function JoinWorkshopForm({ code = "", cancel }: { code?: string; cancel?
   const router = useRouter();
   const codeId = useId();
   const [invalidCode, setInvalidCode] = useState(false);
-  const [trackMismatch, setTrackMismatch] = useState(false);
   const displayName = profile.display_name?.trim();
   const handle = `@${profile.username}`;
   const close = cancel ?? (code ? () => router.push("/workshops") : undefined);
@@ -110,15 +116,11 @@ export function JoinWorkshopForm({ code = "", cancel }: { code?: string; cancel?
       setInvalidCode(true);
       throw new Error("Check the code your instructor shared. It should contain 8 letters or numbers.");
     }
-    setTrackMismatch(false);
-    const item = await apiRequest<Workshop>("/workshops/join", {
-      method: "POST",
-      body: JSON.stringify({ code: entered }),
-    }).catch((cause: unknown) => {
-      // The API's 409 for this case names the track; offer the one action that resolves it.
-      if (cause instanceof ApiError && cause.status === 409 && /language track/i.test(cause.message)) setTrackMismatch(true);
-      throw cause;
-    });
+    // Joining needs only the code; the Workshop brings its own language (ADR 0001).
+    const item = await apiRequest<Workshop>("/workshops/join", { method: "POST", body: JSON.stringify({ code: entered }) });
+    if (!profile.workshop_languages.includes(item.language)) {
+      publishProfileUpdate({ ...profile, workshop_languages: [...profile.workshop_languages, item.language].sort() });
+    }
     cancel?.();
     if (code) router.replace(`/workshops/${item.id}`);
     else router.push(`/workshops/${item.id}`);
@@ -131,7 +133,8 @@ export function JoinWorkshopForm({ code = "", cancel }: { code?: string; cancel?
           <strong>{displayName || handle}</strong>
           {displayName && <span>{handle}</span>}
         </div>
-        <span className="workshop-account-track">{profile.role === "student" ? `${workshopLanguages[profile.enrolled_language]} track` : roleLabels[profile.role]}</span>
+        <span className="workshop-account-track">{profile.role === "student" && profile.workshop_languages.length
+          ? languageList(profile.workshop_languages) : roleLabels[profile.role]}</span>
       </div>
     </div>
     <div className="workshop-field">
@@ -142,8 +145,6 @@ export function JoinWorkshopForm({ code = "", cancel }: { code?: string; cancel?
         defaultValue={code} placeholder="ABCD-2345" onChange={() => setInvalidCode(false)} />
       <small id={`${codeId}-help`}>{code ? "Your invite filled in the code. Confirm below to join." : "Enter or paste the 8-character code from your instructor."}</small>
     </div>
-    {profile.role === "student" && <p className="workshop-join-note">The workshop must use the same programming track as your account.
-      {trackMismatch && <> <Link href="/onboarding?mode=change_track">Change learning track</Link></>}</p>}
   </WorkshopForm>;
 }
 

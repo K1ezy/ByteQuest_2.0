@@ -7,7 +7,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.api.exams import require_practice_help_available
 from app.core.database import get_db
 from app.core.quotas import reserve
 from app.core.security import get_current_user
@@ -118,11 +117,10 @@ def submit_job(
         LearningActivity.id == body.activity_id,
         LearningActivity.activity_type == ActivityKind.challenge,
         LearningActivity.review_status == ReviewState.published,
-        LearningActivity.language == user.enrolled_language,
         student_visible_activity_clause(user.id, accepted_at),
     ).first()
     if activity is None:
-        raise HTTPException(404, "Published challenge not found on your track.")
+        raise HTTPException(404, "Published challenge not found in your Workshops.")
     if not body.dry_run_only and activity_is_closed(activity, accepted_at):
         raise HTTPException(409, "This challenge is closed for submissions.")
     # Practice and official work hold separate budgets, so sample runs can never
@@ -170,7 +168,6 @@ def compare_submission(
     ).one_or_none()
     if completed is None:
         raise unavailable
-    require_practice_help_available(db, user.id)
     job, language = completed
 
     attempts = db.query(ActivityAttempt).filter(

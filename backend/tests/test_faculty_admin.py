@@ -27,6 +27,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from app.api import admin as admin_api
 from app.api import exams as exams_api
 from app.api import faculty_ml as faculty_ml_api
+from app.api import rag_instructor
 from app.api.faculty.common import _save_activity_revision
 from app.core.config import settings
 from app.core.database import get_db
@@ -535,10 +536,25 @@ def test_draft_save_never_publishes_and_approval_publishes(workspace):
     assert unconfirmed.status_code == 422
     assert unconfirmed.json()["detail"]["code"] == "confirmation_required"
 
+    for endpoint, preview_field in [
+        ("drafts/{}/approve", "student_preview_confirmed"),
+        ("activities/{}/publish", "preview_confirmed"),
+    ]:
+        stale_publish = client.post(
+            f"/api/v1/faculty/{endpoint.format(ids['draft'])}",
+            headers=headers,
+            json={"confirm": True, preview_field: True, "content_version": draft["content_version"]},
+        )
+        assert stale_publish.status_code == 409
+        assert stale_publish.json()["detail"]["code"] == "version_conflict"
+
     approved = client.post(
         f"/api/v1/faculty/drafts/{ids['draft']}/approve",
         headers=headers,
-        json={"confirm": True, "student_preview_confirmed": True},
+        json={
+            "confirm": True, "student_preview_confirmed": True,
+            "content_version": revision.json()["draft"]["content_version"],
+        },
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["review_status"] == "published"
@@ -558,6 +574,219 @@ def test_draft_save_never_publishes_and_approval_publishes(workspace):
         f"/api/v1/faculty/drafts?course_id={ids['course_a']}&status=open", headers=headers
     ).json()
     assert str(ids["draft"]) not in [item["activity_id"] for item in queue["items"]]
+
+
+@pytest.mark.parametrize("kind", ["quiz", "challenge"])
+def test_gemini_instructions_reach_the_provider_and_create_a_private_draft(workspace, monkeypatch, kind):
+    client, sessions, ids = workspace
+    headers = _token(ids["faculty"])
+    preferences = 'Focus on "loop boundaries."\nUse small inputs.'
+    excerpt = "Example of checking the boundary of a loop."
+    with sessions() as db:
+        chunk = db.query(DocumentChunk).filter_by(document_id=ids["document"], chunk_index=0).one()
+        chunk_id = str(chunk.id)
+
+    def search(_db, _vector, document_ids, *_settings):
+        assert document_ids == [ids["document"]]
+        return [{"chunk_id": chunk_id, "page_number": 12, "content_text": excerpt}]
+
+    def generate(*, prompt, response_schema, **_kwargs):
+        assert excerpt in prompt
+        marker = "Instructor preferences (JSON string): "
+        assert json.loads(prompt.split(marker, 1)[1].splitlines()[0]) == preferences
+        content = {"title": "Check loop boundaries", "problem_statement": "Check the loop boundaries using small inputs."}
+        if kind == "quiz":
+            content.update(QUIZ_QUESTIONS)
+        else:
+            content.update({
+                "starter_code": "",
+                "reference_solution_code": "print(int(input()) + 1)",
+                "difficulty_level": 1,
+                "guiding_hints": ["Trace input", "Check initialization", "Track updates", "Check output", "Test a boundary"],
+                "test_cases": [
+                    {"order_index": i, "stdin": str(i), "expected_stdout": str(i + 1), "is_hidden": i > 0}
+                    for i in range(3)
+                ],
+            })
+        return response_schema.model_validate(content)
+
+    async def verify(**_kwargs):
+        return True, {}
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(rag_instructor, "generate_embedding", lambda *_: [1.0] + [0.0] * 767)
+    monkeypatch.setattr(rag_instructor, "nearest_chunks", search)
+    monkeypatch.setattr(rag_instructor.GeminiLLMService, "generate_structured", generate)
+    monkeypatch.setattr(rag_instructor, "run_reference_check", verify)
+    endpoint = f"/api/v1/instructor/documents/{ids['document']}/generate-{kind}"
+    form = {"topic_query": "Loops", "language": "python", "difficulty": "3"}
+    oversized = client.post(endpoint, headers=headers, data={**form, "instructor_instructions": "x" * 4001})
+    assert oversized.status_code == 422
+    generated = client.post(endpoint, headers=headers, data={**form, "instructor_instructions": preferences})
+    assert generated.status_code == 200, generated.text
+    body = generated.json()
+    assert body["review_status"] == "draft"
+    assert body["difficulty_level"] == 3
+    if kind == "challenge":
+        assert body["judge0_verified"]
+        hints_url = f"/api/v1/pilot/instructor/activities/{body['activity_id']}/hints"
+        hints = client.get(hints_url, headers=headers).json()
+        assert [(hint["slot"], hint["body"]) for hint in hints] == list(enumerate(
+            ["Trace input", "Check initialization", "Track updates", "Check output", "Test a boundary"], 1))
+        assert client.put(hints_url, headers=headers, json={"slot": 1, "body": "Read the sample input."}).status_code == 200
+        assert client.get(hints_url, headers=headers).json()[0]["body"] == "Read the sample input."
+
+    reviewed = client.get(f"/api/v1/faculty/drafts/{body['activity_id']}", headers=headers).json()
+    assert reviewed["course"]["id"] == str(ids["course_a"])
+    assert reviewed["citations"][0]["page_number"] == 12
+    assert reviewed["published_at"] is None
+    assert preferences not in json.dumps(reviewed)
+
+
+def test_workshop_publication_captures_assignment_prediction_and_limits_access(workspace, monkeypatch):
+    client, sessions, ids = workspace
+    instructor, student, nonmember = (_token(ids[key]) for key in ("faculty", "student", "other_student"))
+    course_id = str(ids["course_a"])
+    workshops = "/api/v1/workshops"
+    with sessions() as db:
+        db.add(CourseMember(course_id=ids["course_a"], profile_id=ids["other_student"], member_role="student", status="active"))
+        db.add(ResearchConsent(student_id=ids["student"], document_version="assignment-test", choice="accepted"))
+        db.commit()
+    workshop = client.post(workshops, headers=instructor, json={"name": "Python Workshop", "language": "python"}).json()
+    assert client.post(f"{workshops}/join", headers=student, json={"code": workshop["join_code"]}).status_code == 200
+    monkeypatch.setattr(settings, "ML_SHADOW_ENABLED", True)
+    monkeypatch.setattr(settings, "ML_SHADOW_RESEARCH_APPROVED", True)
+    monkeypatch.setattr(settings, "RESEARCH_CONSENT_ACTIVE", True)
+    monkeypatch.setattr(settings, "RESEARCH_CONSENT_VERSION", "assignment-test")
+    monkeypatch.setattr(settings, "RESEARCH_CONSENT_TEXT", "Assignment test consent")
+    monkeypatch.setattr(shadow_service, "has_required_prediction_history", lambda *args: True)
+    calls = []
+
+    def predict(db, learner, activity, *, as_of):
+        calls.append(as_of)
+        assert learner.id == ids["student"] and activity.language == ProgrammingLang.python
+        return PredictionResult(dict.fromkeys(FEATURE_NAMES, 3.0), 0.51, True, 0.48, False,
+                                "standard_next", "reviewed-test-model", "random_forest")
+
+    monkeypatch.setattr(shadow_service, "predict_student_success", predict)
+    created = client.post("/api/v1/faculty/activities", headers=instructor, json={
+        "course_id": course_id, "workshop_id": workshop["id"], "activity_type": "challenge", "language": "java",
+        "title": "Sum three values", "topic_concept": "Addition", "problem_statement": "Read three values and print their total.",
+        "reference_solution_code": "print(sum(map(int, input().split())))",
+        "test_cases": [{"order_index": 0, "stdin": "1 2 3", "expected_stdout": "6"}],
+    })
+    assert created.status_code == 201, created.text
+    activity_id = created.json()["activity"]["activity_id"]
+    activity_route = f"/api/v1/faculty/activities/{activity_id}"
+    opened = client.get(activity_route, headers=instructor).json()
+    destination = {"id": workshop["id"], "name": workshop["name"]}
+    assert opened["destination_workshop"] == destination
+    saved = client.patch(activity_route, headers=instructor, json={
+        "content_version": opened["content_version"], "title": "Sum three integers",
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["activity"]["destination_workshop"] == destination
+    from app.services.challenge_verification import challenge_validation_fingerprint, record_challenge_verification
+    with sessions() as db:
+        saved = db.get(LearningActivity, uuid.UUID(activity_id))
+        record_challenge_verification(saved, True, {}, challenge_validation_fingerprint(saved))
+        db.commit()
+
+    route = f"/api/v1/faculty/activities/{activity_id}/publish"
+    published = client.post(route, headers=instructor, json={"confirm": True, "preview_confirmed": True})
+    assert published.status_code == 200, published.text
+    assert any(item["id"] == activity_id for item in client.get("/api/v1/quests", headers=student).json())
+    assert all(item["id"] != activity_id for item in client.get("/api/v1/quests", headers=nonmember).json())
+    assert client.get(f"/api/v1/quests/{activity_id}", headers=nonmember).status_code == 404
+    report = "/api/v1/faculty/ml/predictions"
+    params = {"course_id": course_id}
+    response = client.get(report, headers=instructor, params=params)
+    assert response.status_code == 200, response.text
+    row, = response.json()["rows"]
+    assert calls == [datetime.fromisoformat(row["assigned_at"])] and len(row["features"]) == 10
+    assert (row["prob_lr"], row["label_lr"], row["prob_rf"], row["label_rf"], row["advisory_band"]) == (0.51, True, 0.48, False, "standard_next")
+    assert client.get(report, headers=instructor, params={**params, "through_date": "2020-01-01"}).json()["rows"] == []
+    assert client.get(report, headers=_token(ids["other_faculty"]), params=params).status_code in (403, 404)
+    assert client.get(report, headers=student, params=params).status_code == 403
+    workshop_params = {"workshop_id": workshop["id"]}
+    from app.models.entities import WorkshopMember
+    with sessions() as db:
+        db.add(MLPrediction(student_id=ids["student"], target_activity_id=ids["published"],
+            assigned_at=datetime.fromisoformat(row["assigned_at"]), features_snapshot_json={},
+            logreg_prob=0.9, logreg_pred=True, rf_prob=0.8, rf_pred=True,
+            model_version="reviewed-test-model", selected_model="random_forest", active_sequencer_mode="rule_based"))
+        db.delete(db.query(CourseMember).filter_by(course_id=ids["course_a"], profile_id=ids["other_student"]).one())
+        db.add(WorkshopMember(workshop_id=uuid.UUID(workshop["id"]), profile_id=ids["other_student"]))
+        db.commit()
+    report_response = client.get(report, headers=instructor, params=workshop_params)
+    assert report_response.status_code == 200, report_response.text
+    workshop_report = report_response.json()
+    assert workshop_report["workshop_id"] == workshop["id"]
+    assert {item["id"] for item in workshop_report["students"]} == {str(ids["student"]), str(ids["other_student"])}
+    assert workshop_report["rows"] == [row]
+    assert client.get(report, headers=instructor,
+                      params={**workshop_params, "student_id": str(ids["other_student"])}).json()["rows"] == []
+    assert client.get(report, headers=instructor,
+                      params={**workshop_params, "through_date": "2020-01-01"}).json()["rows"] == []
+    assert client.get(report, headers=instructor, params={**params, **workshop_params}).status_code == 422
+    assert client.get(report, headers=_token(ids["other_faculty"]), params=workshop_params).status_code == 404
+    assert client.get(report, headers=student, params=workshop_params).status_code == 403
+    assert client.delete(f"{workshops}/{workshop['id']}/members/{ids['student']}", headers=instructor).status_code == 204
+    assert client.get(report, headers=instructor, params=workshop_params).json()["rows"] == []
+    assert client.post(f"{workshops}/{workshop['id']}/archive", headers=instructor).status_code == 200
+    assert client.get(report, headers=instructor, params=workshop_params).status_code == 404
+    assert client.get("/api/v1/exams", headers=student).status_code == 404
+    assert client.post("/api/v1/exams/instructor", headers=instructor, json={}).status_code == 404
+
+
+def test_local_demo_predictions_are_scoped_and_separate_from_saved_predictions(workspace, monkeypatch, tmp_path):
+    client, sessions, ids = workspace
+    instructor = _token(ids["faculty"])
+    workshop = client.post("/api/v1/workshops", headers=instructor, json={
+        "name": "Synthetic demonstration", "language": "python", "activity_ids": [str(ids["published"])],
+    })
+    assert workshop.status_code == 201, workshop.text
+    workshop_id = workshop.json()["id"]
+    assert client.post("/api/v1/workshops/join", headers=_token(ids["student"]),
+                       json={"code": workshop.json()["join_code"]}).status_code == 200
+
+    fixture = tmp_path / "demo.json"
+    fixture.write_text(json.dumps({
+        "model_version": "synthetic-v1", "selected_model": "random_forest",
+        "workshops": {workshop_id: [{
+            "snapshot_id": "DEMO-001", "student_id": str(ids["student"]), "activity_id": str(ids["published"]),
+            "assigned_at": "2026-11-24T17:00:00Z", "prior_completed": 2,
+            "prob_lr": 0.49, "prob_rf": 0.61, "features": dict.fromkeys(FEATURE_NAMES, 3.0),
+        }]},
+    }), encoding="utf-8")
+    monkeypatch.setattr(settings, "ML_DEMO_SNAPSHOTS_FILE", fixture)
+    monkeypatch.setattr(settings, "SUPABASE_URL", "http://127.0.0.1:15431")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    report = "/api/v1/faculty/ml/predictions"
+    params = {"workshop_id": workshop_id}
+
+    assert "demo_model_version" not in client.get(report, headers=instructor, params=params).json()
+    with sessions() as db:
+        learner = db.get(Profile, ids["student"])
+        # Encode the unique test identity as letters to follow the account handle constraint.
+        learner.username = "thesisdemo" + ids["student"].hex.translate(str.maketrans("0123456789", "ghijklmnop"))
+        learner.email = f"thesis-{ids['student'].hex}@bytequest.test"
+        db.commit()
+
+    result = client.get(report, headers=instructor, params=params).json()
+    assert result["demo_model_version"] == "synthetic-v1"
+    row, = result["rows"]
+    assert (row["label_lr"], row["label_rf"], row["advisory_band"]) == (False, True, "advance_next_level")
+    assert row["assigned_at"] == "2026-11-24T17:00:00Z" and len(row["features"]) == 10
+    assert client.get(report, headers=instructor, params={**params, "through_date": "2026-11-24"}).json()["rows"] == []
+    assert client.get(report, headers=instructor, params={**params, "from_date": "2026-11-25"}).json()["rows"] == [row]
+    assert client.get(report, headers=_token(ids["other_faculty"]), params=params).status_code == 404
+    assert client.get(report, headers=_token(ids["student"]), params=params).status_code == 403
+    with sessions() as db:
+        assert db.query(MLPrediction).filter_by(student_id=ids["student"]).count() == 0
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert "demo_model_version" not in client.get(report, headers=instructor, params=params).json()
 
 
 def test_reject_requires_a_reason_and_returns_to_queue(workspace):
@@ -625,7 +854,7 @@ def test_material_list_and_dashboard_counts_agree(workspace):
     body = dashboard.json()
     assert body["counts"]["drafts_awaiting_review"] == 1
     assert body["counts"]["materials_needing_attention"] == 1
-    assert body["queue_hrefs"]["drafts"] == f"/instructor/review?course={ids['course_a']}&status=open"
+    assert body["queue_hrefs"]["drafts"] == f"/instructor/activities?course={ids['course_a']}&status=draft"
 
     drafts = client.get(f"/api/v1/faculty/drafts?course_id={ids['course_a']}&status=open", headers=headers).json()
     assert len(drafts["items"]) == body["counts"]["drafts_awaiting_review"]
@@ -638,6 +867,51 @@ def test_material_list_and_dashboard_counts_agree(workspace):
     assert materials["items"][0]["state"] == "needs_review"
     for item in body["action_queue"]:
         assert f"course={ids['course_a']}" in item["href"]
+
+
+def test_activities_combines_manual_drafts_with_gemini_review_and_saved_readiness(workspace):
+    client, _db, ids = workspace
+    headers = _token(ids["faculty"])
+    course_id = str(ids["course_a"])
+    created = client.post(
+        "/api/v1/faculty/activities",
+        headers=headers,
+        json={
+            "course_id": course_id,
+            "activity_type": "quiz",
+            "language": "python",
+            "title": "Manual loops practice",
+            "topic_concept": "Loops",
+            "problem_statement": "Follow the loops and choose the right answer.",
+        },
+    )
+    assert created.status_code == 201, created.text
+    manual = created.json()["activity"]
+    assert manual["publication_issues"] == ["invalid_quiz"]
+
+    list_url = "/api/v1/faculty/activities"
+    params = {"course_id": course_id, "status": "draft"}
+    rows = client.get(list_url, headers=headers, params=params).json()
+    assert {row["activity_id"] for row in rows["items"]} == {manual["activity_id"], str(ids["draft"])}
+    review = client.get(list_url, headers=headers, params={**params, "review": "needs-review"}).json()
+    assert [row["activity_id"] for row in review["items"]] == [str(ids["draft"])]
+    assert review["items"][0]["generated"] is True
+    assert review["counts"]["needs-review"] == 1
+
+    detail_url = f"{list_url}/{manual['activity_id']}"
+    saved = client.patch(detail_url, headers=headers, json={
+        "content_version": manual["content_version"],
+        "quiz_questions": QUIZ_QUESTIONS,
+        "opens_at": "2026-12-01T10:00:00+08:00",
+    })
+    assert saved.status_code == 200, saved.text
+    ready = saved.json()["activity"]
+    assert ready["publication_issues"] == []
+    assert ready["state"] == "draft"
+    assert ready["opens_at"] == "2026-12-01T02:00:00Z"
+    cleared = client.patch(detail_url, headers=headers, json={"content_version": ready["content_version"], "opens_at": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["activity"]["opens_at"] is None
 
 
 def test_performance_and_ml_are_course_scoped(workspace):
@@ -937,6 +1211,22 @@ def test_trend_reports_how_many_results_each_daily_average_uses():
     ]
 
 
+def test_class_trend_averages_first_tries_by_week_or_day():
+    events = [
+        {"at": "2026-11-17T01:00:00Z", "kind": "challenge", "score_percentage": 40.0, "first_try": True},
+        {"at": "2026-11-17T02:00:00Z", "kind": "challenge", "score_percentage": 100.0, "first_try": False},  # a retry
+        {"at": "2026-11-19T10:00:00Z", "kind": "challenge", "score_percentage": 60.0, "first_try": True},
+        {"at": "2026-11-24T10:00:00Z", "kind": "quiz", "score_percentage": 100.0, "first_try": True},
+    ]
+    # Weeks start on Monday (Nov 16 and Nov 23, 2026); retries never enter the class trend.
+    assert faculty_ml_api._trend(events, first_tries_only=True, scale="weekly") == [
+        {"date": "2026-11-16", "quiz": None, "challenge": 50.0, "exam": None, "quiz_count": 0, "challenge_count": 2, "exam_count": 0},
+        {"date": "2026-11-23", "quiz": 100.0, "challenge": None, "exam": None, "quiz_count": 1, "challenge_count": 0, "exam_count": 0},
+    ]
+    daily = faculty_ml_api._trend(events, first_tries_only=True, scale="daily")
+    assert [(p["date"], p["challenge"], p["challenge_count"]) for p in daily][:2] == [("2026-11-17", 40.0, 1), ("2026-11-19", 60.0, 1)]
+
+
 def test_forecast_history_and_quality_never_cross_course_boundaries(workspace, monkeypatch):
     client, db_session, ids = workspace
     monkeypatch.setattr(settings, "RESEARCH_CONSENT_ACTIVE", True)
@@ -1124,7 +1414,8 @@ def test_public_signup_username_is_reserved_with_auth_user(workspace):
         profile = db.get(Profile, created)
         assert profile.username == "freshhandle"
         assert profile.role == UserRole.student
-        assert profile.enrolled_language == ProgrammingLang.cpp
+        assert profile.enrolled_language is None
+        assert profile.track_selected_at is None
         assert profile.pseudonym_id == f"stu_{created.hex}"
         assert (profile.school_id, profile.year_level, profile.block_section) == (first_school_id, 3, "F")
 
@@ -1192,7 +1483,7 @@ def test_school_id_availability_matches_the_signup_rule(workspace):
     assert client.post(endpoint, json={"school_id": school_id}).json() == {"available": False}
 
 
-def test_ml_exam_history_waits_for_release_and_uses_overall_score_once(workspace):
+def test_practice_analytics_ignore_legacy_exams_even_after_release(workspace):
     client, db_session, ids = workspace
     now = datetime.now(timezone.utc)
     with db_session() as db:
@@ -1225,11 +1516,11 @@ def test_ml_exam_history_waits_for_release_and_uses_overall_score_once(workspace
         assert len(history) == 1 and history[0]["score_percentage"] == 80.0
         assert released_exam_history(db, ids["student"], ids["course_a"], as_of=now - timedelta(hours=1)) == []
         after = client.get(f"/api/v1/faculty/ml?course_id={ids['course_a']}", headers=_token(ids["faculty"])).json()
-        assert after["students"][0]["exam_count"] == 1
+        assert after["students"][0]["exam_count"] == 0
         assert after["students"][0]["challenge_count"] == 1
         detail = client.get(f"/api/v1/faculty/ml/students/{ids['student']}?course_id={ids['course_a']}",
                             headers=_token(ids["faculty"])).json()
-        assert any(point["exam"] == 80.0 and point["exam_count"] == 1 for point in detail["trend"])
+        assert all(point["exam"] is None and point["exam_count"] == 0 for point in detail["trend"])
         summary = released_exam_summary(db, exam.id, learners, [attempt])
         assert summary["average_percent"] == 80
         later = ExamAttempt(exam_id=exam.id, student_id=ids["student"], attempt_number=2,
@@ -1246,62 +1537,6 @@ def test_ml_exam_history_waits_for_release_and_uses_overall_score_once(workspace
         assert summary["submitted"] == 1 and summary["average_percent"] == 90
         assert sum(b["count"] for b in summary["score_bands"]) == 1
         assert summary["items"][0]["attempted"] == summary["items"][0]["passed"] == 1
-
-
-def test_exam_release_timestamp_is_stable_idempotent_and_scoring_failure_is_isolated(workspace, monkeypatch):
-    client, db_session, ids = workspace
-    now = datetime.now(timezone.utc)
-    with db_session() as db:
-        exam = Exam(created_by=ids["faculty"], title="Retake timing", opens_at=now - timedelta(days=2),
-                    closes_at=now - timedelta(days=1), duration_minutes=30, published_at=now - timedelta(days=2))
-        db.add(exam)
-        db.flush()
-        db.add(ExamItem(exam_id=exam.id, activity_id=ids["published"], position=1, points=100, snapshot_json={}))
-        first = ExamAttempt(exam_id=exam.id, student_id=ids["student"], attempt_number=1,
-                            status="submitted", started_at=now - timedelta(days=2), due_at=now - timedelta(days=1),
-                            submitted_at=now - timedelta(days=1), score=80, max_score=100)
-        db.add(first)
-        db.commit()
-        exam_id, first_id = exam.id, first.id
-
-    scoring_calls = []
-    def fail_optional_scoring(*args):
-        scoring_calls.append("failed")
-        raise RuntimeError("model service failed")
-    monkeypatch.setattr(exams_api, "_score_released_exam", fail_optional_scoring)
-    url = f"/api/v1/exams/instructor/{exam_id}/release"
-    released = client.post(url, headers=_token(ids["faculty"]))
-    assert released.status_code == 200, released.text
-    assert scoring_calls == ["failed"]
-    first_release = released.json()["released_at"]
-    with db_session() as db:
-        assert db.get(ExamAttempt, first_id).result_released_at.isoformat() == first_release.replace("Z", "+00:00")
-        assert len(released_exam_history(db, ids["student"], ids["course_a"])) == 1
-
-    again = client.post(url, headers=_token(ids["faculty"]))
-    assert again.status_code == 200
-    assert again.json()["released_at"] == first_release
-    assert scoring_calls == ["failed"]
-
-    with db_session() as db:
-        second = ExamAttempt(exam_id=exam_id, student_id=ids["student"], attempt_number=2,
-                             status="submitted", started_at=datetime.now(timezone.utc),
-                             due_at=datetime.now(timezone.utc), submitted_at=datetime.now(timezone.utc),
-                             score=60, max_score=100)
-        db.add(second)
-        db.commit()
-        second_id = second.id
-    monkeypatch.setattr(exams_api, "_score_released_exam", lambda *args: scoring_calls.append("second"))
-    retake_release = client.post(url, headers=_token(ids["faculty"]))
-    assert retake_release.status_code == 200, retake_release.text
-    assert scoring_calls == ["failed", "second"]
-    with db_session() as db:
-        history = released_exam_history(db, ids["student"], ids["course_a"])
-        assert [row["exam_attempt_id"] for row in history] == [str(first_id), str(second_id)]
-        assert history[0]["created_at"].isoformat() == first_release.replace("Z", "+00:00")
-        assert history[1]["created_at"] > history[0]["created_at"]
-        assert len(released_exam_history(db, ids["student"], ids["course_a"],
-                                         as_of=history[0]["created_at"], include_at_cutoff=True)) == 1
 
 
 def test_duplicate_email_and_assignment_conflicts_are_inline(workspace):
@@ -1367,6 +1602,7 @@ def test_account_creation_provisions_a_profile_and_course_access(workspace, monk
         profile = db.query(Profile).filter(Profile.id == new_id).one()
         assert profile.role == UserRole.instructor
         assert profile.email == "new.faculty@example.test"
+        assert profile.enrolled_language is None  # nobody is given a language; Workshops supply it (ADR 0001)
         membership = (
             db.query(CourseMember)
             .filter(CourseMember.profile_id == new_id, CourseMember.course_id == ids["course_a"])
@@ -2035,7 +2271,7 @@ def test_archiving_a_course_closes_its_activities_keeps_history_and_restores(wor
         assert "course.archived" in actions and "course.restored" in actions
 
 
-def test_archive_is_blocked_while_an_exam_using_the_course_is_open_or_scheduled(workspace):
+def test_archiving_course_ignores_retired_exams(workspace):
     client, new_session, ids = workspace
     now = datetime.now(timezone.utc)
     with new_session() as db:
@@ -2048,15 +2284,10 @@ def test_archive_is_blocked_while_an_exam_using_the_course_is_open_or_scheduled(
         exam_id = exam.id
     admin = _token(ids["admin"])
     impact = client.get(f"/api/v1/admin/courses/{ids['course_a']}/impact", headers=admin).json()
-    assert [e["title"] for e in impact["blocking_exams"]] == ["Midterm"] and impact["students"] == 1
-    refused = client.post(f"/api/v1/admin/courses/{ids['course_a']}/archive", headers=admin)
-    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "course_has_exam"
-    with new_session() as db:
-        assert db.get(Course, ids["course_a"]).status == "active"
-        exam = db.get(Exam, exam_id)
-        exam.opens_at, exam.closes_at = now - timedelta(days=2), now - timedelta(days=1)
-        db.commit()
+    assert impact["blocking_exams"] == [] and impact["students"] == 1
     assert client.post(f"/api/v1/admin/courses/{ids['course_a']}/archive", headers=admin).status_code == 200
+    with new_session() as db:
+        assert db.get(Exam, exam_id).title == "Midterm"
 
 
 def test_course_creation_audit_entry_links_to_the_new_course(workspace):
@@ -2086,3 +2317,36 @@ def test_course_edit_changes_title_and_description_with_an_audit_entry(workspace
         summary = db.query(AuditEvent.summary).filter(AuditEvent.action == "course.updated",
                                                       AuditEvent.course_id == ids["course_a"]).scalar()
         assert "renamed from Introduction to Python" in summary
+
+
+def test_class_snapshot_reports_last_weeks_counts(workspace):
+    from app.services.workspace_queries import class_snapshot
+
+    _, db_session, ids = workspace
+    now = datetime.now(timezone.utc)
+    with db_session() as db:
+        course = Course(code=uuid.uuid4().hex[:24], title="Last-week snapshot")
+        db.add(course)
+        db.flush()
+        early, recent, idle = ids["student"], ids["other_student"], ids["faculty"]
+        db.add_all(CourseMember(course_id=course.id, profile_id=p, member_role="student", status="active")
+                   for p in (early, recent, idle))
+        activity = LearningActivity(created_by=ids["faculty"], course_id=course.id, activity_type=ActivityKind.quiz,
+                                    language=ProgrammingLang.python, topic_concept="Loops", title="Loops check",
+                                    review_status=ReviewState.published, published_at=now - timedelta(days=20),
+                                    quiz_questions_json={"questions": []})
+        db.add(activity)
+        db.flush()
+        db.add_all([
+            ActivityAttempt(student_id=early, activity_id=activity.id, attempt_number=1, is_successful=False,
+                            score_percentage=10, created_at=now - timedelta(days=10)),
+            ActivityAttempt(student_id=recent, activity_id=activity.id, attempt_number=1, is_successful=False,
+                            score_percentage=10, created_at=now - timedelta(days=2)),
+        ])
+        db.flush()
+        snapshot = class_snapshot(db, course.id, as_of=now)
+        # Now: only "idle" hasn't started and only "recent" practised this week.
+        # A week ago: "recent" hadn't started yet either, and only "early" had practised that week.
+        assert (snapshot["need_follow_up"], snapshot["active_7d"]) == (1, 1)
+        assert snapshot["last_week"] == {"need_follow_up": 2, "active_7d": 1}
+        db.rollback()

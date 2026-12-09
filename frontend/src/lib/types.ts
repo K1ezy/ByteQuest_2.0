@@ -6,7 +6,8 @@ export interface Profile {
   pseudonym_id: string;
   username: string;
   role: UserRole;
-  enrolled_language: ProgrammingLanguage;
+  /** Languages of the active Workshops this account belongs to (ADR 0001); students choose none separately. */
+  workshop_languages: ProgrammingLanguage[];
   year_level: number;
   semester: number;
   xp_points: number;
@@ -16,8 +17,6 @@ export interface Profile {
   avatar_url?: string | null;
   email?: string | null;
   created_at?: string | null;
-  /** True until a student saves their learning track; always false for staff. */
-  needs_track_setup?: boolean;
   /** False while the account still has its generated starter handle; the server owns this rule. */
   handle_chosen?: boolean;
 }
@@ -41,16 +40,21 @@ export interface Quest {
   topic_concept: string;
   difficulty_level: number;
   sequence_order: number;
-  /** Place in this learner's own quest list (what "Quest #" shows). */
+  /** Place in this learner's own quest list (the "#" number on its card). */
   position?: number;
   added_at: string;
   added_at_estimated: boolean;
+  /** Scheduled deadline, if the instructor set one. */
+  closes_at?: string | null;
   /** Best solve-quality stars (1-3) on a solved code challenge; null otherwise. */
   stars?: number | null;
   xp_reward: number;
   problem_statement: string | null;
   starter_code: string | null;
   is_completed: boolean;
+  /** The one recommended activity across every Workshop; the Dashboard recommends the same one. */
+  next_up?: boolean;
+  completed_at?: string | null;
   is_closed?: boolean;
   pass_mark_percent?: number | null;
   quiz_questions?: QuizQuestion[] | null;
@@ -76,10 +80,19 @@ export interface Workshop extends WorkshopClassroomDetails {
   joining_enabled: boolean;
   archived: boolean;
   owner_name: string;
+  owner_avatar_url?: string | null;
+  cover_image?: string | null;
   member_count: number;
   activity_ids: string[];
   activities: { activity_id: string; topic: string | null; position: number; added_at: string }[];
   next_closes_at?: string | null;
+}
+
+export interface WorkshopLesson {
+  document_id: string;
+  title: string;
+  description: string | null;
+  practice_status: "ready" | "indexing" | "unavailable";
 }
 
 export interface Evaluation {
@@ -132,6 +145,8 @@ export type CodexResponse = {
 };
 
 export type MasteryConcept = {
+  /** A concept is learned per language: Loops in Python and Loops in Java are separate (ADR 0001). */
+  language: ProgrammingLanguage;
   concept: string;
   total: number;
   completed: number;
@@ -142,10 +157,11 @@ export type MasteryConcept = {
   activity_ids: string[];
   memory?: MemoryConcept | null;
 };
-export type MasteryMapResponse = { track: ProgrammingLanguage; concepts: MasteryConcept[] };
+export type MasteryMapResponse = { languages: ProgrammingLanguage[]; concepts: MasteryConcept[] };
 
 export type MemoryState = "fresh" | "due" | "fading" | "long_term";
 export type MemoryConcept = {
+  language: ProgrammingLanguage;
   concept: string;
   stage: number;
   state: MemoryState;
@@ -176,6 +192,7 @@ export type ReviewResult = {
 };
 export type RecallReview = {
   id: string;
+  language: ProgrammingLanguage;
   concept: string;
   stage: number;
   questions: QuizQuestion[];

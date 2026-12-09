@@ -1,14 +1,14 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { UserRole, Workshop } from "@/lib/types";
+import type { ProgrammingLanguage, UserRole, Workshop } from "@/lib/types";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), push: vi.fn(), replace: vi.fn(), role: "student" as UserRole }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), push: vi.fn(), replace: vi.fn(), role: "student" as UserRole, language: "python" as ProgrammingLanguage | null }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: mocks.push, replace: mocks.replace }) }));
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(), apiRequest: mocks.api,
 }));
 vi.mock("@/components/app-shell", () => ({
-  useShellProfile: () => ({ role: mocks.role, username: "learner", enrolled_language: "python" }),
+  useShellProfile: () => ({ role: mocks.role, username: "learner", workshop_languages: mocks.language ? [mocks.language] : [] }),
 }));
 
 import { JoinWorkshopForm, WorkshopHome } from "./workshop-home";
@@ -22,12 +22,13 @@ const item: Workshop = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.role = "student";
+  mocks.language = "python";
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
 });
 afterEach(cleanup);
 
-it("shows the signed-in track and joins with the entered code", async () => {
+it("shows the signed-in Workshop languages and joins with the entered code", async () => {
   mocks.api.mockImplementation(async (path: string) => path === "/workshops/join" ? item : []);
   render(<WorkshopHome />);
   await screen.findByRole("heading", { name: "No workshops yet" });
@@ -37,7 +38,7 @@ it("shows the signed-in track and joins with the entered code", async () => {
   fireEvent.click(trigger);
   expect(screen.getByText("Signed in as")).toBeTruthy();
   expect(screen.getByText("@learner")).toBeTruthy();
-  expect(screen.getByText("Python track")).toBeTruthy();
+  expect(screen.getByText("Python")).toBeTruthy();
   expect(document.activeElement).toBe(screen.getByLabelText("Workshop code"));
   fireEvent.change(screen.getByLabelText("Workshop code"), { target: { value: "abcd-2345" } });
   fireEvent.submit(screen.getByLabelText("Workshop code").closest("form")!);
@@ -101,4 +102,14 @@ it("switches an instructor between active and archived lists", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Archived" }));
   expect(await screen.findByRole("link", { name: /Past workshop/ })).toBeTruthy();
   expect(screen.queryByRole("link", { name: /Python practice/ })).toBeNull();
+});
+
+it("joins a student with no Workshop yet using only the code, in any language", async () => {
+  mocks.language = null;
+  mocks.api.mockResolvedValueOnce({ ...item, language: "java" });
+  render(<JoinWorkshopForm code="ABCD2345" />);
+  expect(screen.queryByRole("radio")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Join Workshop" }));
+  await vi.waitFor(() => expect(mocks.replace).toHaveBeenCalledWith("/workshops/workshop-1"));
+  expect(mocks.api).toHaveBeenCalledWith("/workshops/join", { method: "POST", body: '{"code":"ABCD2345"}' });
 });

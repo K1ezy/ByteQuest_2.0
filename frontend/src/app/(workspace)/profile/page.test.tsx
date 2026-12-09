@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const mocks = vi.hoisted(() => ({
   router: { replace: vi.fn(), push: vi.fn() },
@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   getMyProfile: vi.fn(),
   getMyAnalytics: vi.fn(),
   updateMyProfile: vi.fn(),
-  updateMyTrack: vi.fn(),
+  updateMyAcademicDetails: vi.fn(),
   uploadMyAvatar: vi.fn(),
   deleteMyAvatar: vi.fn(),
   requestResetLink: vi.fn(),
@@ -47,7 +47,7 @@ vi.mock("@/lib/workspace", async (importOriginal) => {
     getMyProfile: mocks.getMyProfile,
     getMyAnalytics: mocks.getMyAnalytics,
     updateMyProfile: mocks.updateMyProfile,
-    updateMyTrack: mocks.updateMyTrack,
+    updateMyAcademicDetails: mocks.updateMyAcademicDetails,
     uploadMyAvatar: mocks.uploadMyAvatar,
     deleteMyAvatar: mocks.deleteMyAvatar,
   };
@@ -62,7 +62,7 @@ const profile = {
   pseudonym_id: "student_verify",
   username: "studentverify",
   role: "student" as const,
-  enrolled_language: "python" as const,
+  workshop_languages: ["python" as const],
   year_level: 2,
   semester: 1,
   xp_points: 125,
@@ -89,6 +89,8 @@ const analytics = {
     xp_into_level: 125,
     xp_to_next_level: 125,
     level_progress_percent: 50,
+    quests_completed: 5,
+    quests_total: 9,
     active_days_30: 0,
     current_streak: 0,
     longest_streak: 0,
@@ -104,6 +106,7 @@ const analytics = {
     by_type: [{ activity_type: "quiz", attempts: 0, average_score: 0, pass_rate: 0 }],
     by_topic: [],
     score_trend: [],
+    recent_attempts: [],
     exam_history: [{
       exam_id: "exam-id",
       title: "Midterm",
@@ -125,9 +128,14 @@ beforeEach(() => {
   mocks.getMyProfile.mockResolvedValue(profile);
   mocks.getMyAnalytics.mockResolvedValue(analytics);
   // Each endpoint returns its real shape, so panels never receive another endpoint's payload.
-  mocks.apiRequest.mockImplementation(async (path: string) => path.startsWith("/quests/codex")
-    ? { locked: true, day: 0, unlock: { unlocked: false, unlock_day: 21, unlocks_on: null }, categories: [] }
-    : { available: false, version: null, choice: null });
+  mocks.apiRequest.mockImplementation(async (path: string) => {
+    if (path.startsWith("/quests/progress-recap")) return {
+      days: 7, period_start: "2026-11-18", period_end: "2026-11-24",
+      previous_start: "2026-11-11", previous_end: "2026-11-17",
+      comparison: "new_learner", enough_activity: false, metrics: [],
+    };
+    return { available: false, version: null, choice: null };
+  });
   mocks.requestResetLink.mockResolvedValue(true);
   mocks.updateMyProfile.mockImplementation(async (body: { display_name?: string; bio?: string }) => ({ ...profile, ...body }));
 });
@@ -155,7 +163,7 @@ it("edits identity from one form, sends only changed fields and publishes the sa
 
   await waitFor(() => expect(mocks.updateMyProfile).toHaveBeenCalledOnce());
   expect(mocks.updateMyProfile).toHaveBeenCalledWith({ display_name: "Student Updated", bio: "Learning loops" });
-  expect(mocks.updateMyTrack).not.toHaveBeenCalled();
+  expect(mocks.updateMyAcademicDetails).not.toHaveBeenCalled();
   expect(await screen.findByRole("heading", { name: "Student Updated" })).toBeTruthy();
   expect(screen.getByText("Learning loops")).toBeTruthy();
   expect(updatedEvents).toHaveLength(1);
@@ -210,23 +218,24 @@ it("hides a generated starter handle, never re-saves it, and blocks an invalid h
   await waitFor(() => expect(mocks.updateMyProfile).toHaveBeenCalledWith({ bio: "Hi" }));
 });
 
-it("saves the learning track from the same form and keeps it open when only the track fails", async () => {
-  mocks.updateMyTrack.mockRejectedValueOnce(new Error("Track service offline"));
+it("saves year and semester from the same form and keeps it open when only they fail", async () => {
+  mocks.updateMyAcademicDetails.mockRejectedValueOnce(new Error("Profile service offline"));
   render(<ProfilePage />);
-  expect(await screen.findByText(/Python track · Year 2 · Semester 1/)).toBeTruthy();
+  expect(await screen.findByText(/Python · Year 2 · Semester 1/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: /Edit profile/ }));
+  expect(screen.queryByLabelText("Language")).toBeNull();
   fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Student Updated" } });
-  fireEvent.change(screen.getByLabelText("Language"), { target: { value: "java" } });
+  fireEvent.change(screen.getByLabelText("Year level"), { target: { value: "3" } });
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
-  expect(await screen.findByText(/Your details were saved, but the learning track was not: Track service offline/)).toBeTruthy();
+  expect(await screen.findByText(/Your details were saved, but your year and semester were not: Profile service offline/)).toBeTruthy();
   expect(mocks.updateMyProfile).toHaveBeenCalledWith({ display_name: "Student Updated" });
-  mocks.updateMyTrack.mockImplementation(async (body: { enrolled_language: string; year_level: number; semester: number }) =>
-    ({ ...profile, display_name: "Student Updated", enrolled_language: body.enrolled_language }));
+  mocks.updateMyAcademicDetails.mockImplementation(async (body: { year_level: number; semester: number }) =>
+    ({ ...profile, display_name: "Student Updated", year_level: body.year_level }));
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-  await waitFor(() => expect(mocks.updateMyTrack).toHaveBeenLastCalledWith({ enrolled_language: "java", year_level: 2, semester: 1 }));
+  await waitFor(() => expect(mocks.updateMyAcademicDetails).toHaveBeenLastCalledWith({ year_level: 3, semester: 1 }));
   expect(mocks.updateMyProfile).toHaveBeenCalledOnce();
-  expect(await screen.findByText(/Java track · Year 2 · Semester 1/)).toBeTruthy();
+  expect(await screen.findByText(/Python · Year 3 · Semester 1/)).toBeTruthy();
 });
 
 it("opens straight into handle editing from the leaderboard deep link and then clears it", async () => {
@@ -252,17 +261,49 @@ it("cancels with Escape without saving and returns focus to Edit profile", async
   expect(mocks.updateMyProfile).not.toHaveBeenCalled();
 });
 
-it("uses the activity URL for progress details and preserves embargoed exam data", async () => {
+it("uses the activity URL for progress details and hides retired exams", async () => {
   mocks.searchParams = new URLSearchParams("tab=activity");
   render(<ProfilePage />);
 
   expect((await screen.findByRole("link", { name: "Progress" })).getAttribute("aria-current")).toBe("page");
+  expect((await screen.findByRole("progressbar", { name: "5 of 9 activities passed" })).getAttribute("value")).toBe("56");
+  expect(screen.getByText(/You passed 5 of 9 activities.* 4 more are open\./)).toBeTruthy();
+  expect(screen.queryByText("Attempts passed")).toBeNull();
+  expect(screen.getByRole("progressbar", { name: "XP toward level 3" }).getAttribute("value")).toBe("125");
+  expect(screen.getByRole("heading", { name: "Recent attempts" })).toBeTruthy();
   expect(await screen.findByRole("heading", { name: "How you solve challenges" })).toBeTruthy();
   expect(screen.getByText("1 of 2")).toBeTruthy();
   expect(screen.getByText("1 of 3")).toBeTruthy();
   expect(screen.getByText(/Try one before opening a hint/)).toBeTruthy();
-  expect(screen.getAllByText(/Awaiting release/).length).toBeGreaterThan(0);
+  expect(screen.queryByRole("heading", { name: "Exam history" })).toBeNull();
   expect(screen.getByRole("img", { name: "Quizzes: 0%" })).toBeTruthy();
+});
+
+it("opens Mastery inside Profile with links to filtered quests", async () => {
+  mocks.searchParams = new URLSearchParams("tab=mastery");
+  mocks.apiRequest.mockImplementation(async (path: string) => {
+    if (path === "/quests/mastery-map") return { languages: ["python"], concepts: [{
+      language: "python", concept: "Loops & arrays", total: 3, completed: 2, mastery_percent: 67, state: "in_progress",
+      average_stars: 2.5, weak_spot: "logic_error",
+    }] };
+    if (path === "/reviews") return { locked: false, concepts: [], due_count: 0 };
+    return { locked: true, day: 0, unlock: { unlocked: false, unlock_day: 21, unlocks_on: null }, categories: [] };
+  });
+  render(<ProfilePage />);
+
+  const node = await screen.findByRole("link", { name: /Loops & arrays in Python, 2 of 3 complete, 67% of its activities passed/ });
+  expect(node.getAttribute("href")).toBe("/quests?concept=Loops%20%26%20arrays&language=python");
+  expect(screen.getByRole("link", { name: "Mastery" }).getAttribute("aria-current")).toBe("page");
+  expect(screen.getByRole("heading", { name: "Debugger's Codex" })).toBeTruthy();
+  expect(mocks.getMyAnalytics).not.toHaveBeenCalled();
+});
+
+it("opens the academic details from a bookmarked edit link", async () => {
+  mocks.searchParams = new URLSearchParams("edit=track");
+  render(<ProfilePage />);
+  const yearLevel = await screen.findByRole("combobox", { name: "Year level" });
+  await waitFor(() => expect(document.activeElement).toBe(yearLevel));
+  expect(mocks.router.replace).toHaveBeenCalledWith("/profile", { scroll: false });
 });
 it("opens Progress for the old overview link and exposes role-aware navigation", async () => {
   mocks.searchParams = new URLSearchParams("tab=overview");
@@ -276,7 +317,6 @@ it("opens Progress for the old overview link and exposes role-aware navigation",
 
 it("provides private account controls and student research consent without analytics dependency", async () => {
   mocks.searchParams = new URLSearchParams("tab=account");
-  mocks.getMyAnalytics.mockRejectedValueOnce(new Error("Analytics offline"));
   render(<ProfilePage />);
 
   expect(await screen.findByRole("heading", { name: "Your ByteQuest account" })).toBeTruthy();
@@ -285,6 +325,7 @@ it("provides private account controls and student research consent without analy
   fireEvent.click(screen.getByRole("button", { name: "Email reset link" }));
   expect(mocks.requestResetLink).toHaveBeenCalledWith("student@example.test");
   expect(await screen.findByRole("heading", { name: "Research participation" })).toBeTruthy();
+  expect(mocks.getMyAnalytics).not.toHaveBeenCalled();
 });
 
 const instructorAnalytics = {
@@ -335,7 +376,7 @@ it("labels faculty and admin activity views without gamifying them", async () =>
   mocks.getMyAnalytics.mockResolvedValueOnce({ role: "instructor", instructor: instructorAnalytics });
   const { unmount } = render(<ProfilePage />);
   expect((await screen.findByRole("link", { name: "Teaching" })).getAttribute("aria-current")).toBe("page");
-  expect(screen.getByRole("heading", { name: "Teaching activity" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "Teaching activity" })).toBeTruthy();
   expect(screen.queryByText(/streak/i)).toBeNull();
   unmount();
 
@@ -343,7 +384,7 @@ it("labels faculty and admin activity views without gamifying them", async () =>
   mocks.getMyAnalytics.mockResolvedValueOnce({ role: "admin", admin: adminAnalytics });
   render(<ProfilePage />);
   expect((await screen.findByRole("link", { name: "Stewardship" })).getAttribute("aria-current")).toBe("page");
-  expect(screen.getByText("Accounts by role")).toBeTruthy();
+  expect(await screen.findByText("Accounts by role")).toBeTruthy();
 });
 
 it("shows faculty attention counts and the single highest-priority action", async () => {
@@ -386,15 +427,37 @@ it("renders role sections when the payload omits the newer fields", async () => 
 
 it("links recorded topics, shows badge descriptions and provides a score trend table", async () => {
   mocks.getMyAnalytics.mockResolvedValueOnce({ ...analytics, student:{...analytics.student,
-    by_topic:["Strings & files","General"].map(topic => ({topic,attempts:1,average_score:40})),
-    score_trend:[{title:"Intro",created_at:"2026-11-05T00:00:00Z",score_percentage:40},{title:"Practice",created_at:"2026-11-06T00:00:00Z",score_percentage:85}],
+    total_attempts: 6,
+    recent_attempts: Array.from({ length: 6 }, (_, index) => ({
+      attempt_id: `attempt-${index}`, activity_id: `quiz-${index}`, title: `Practice quiz ${index}`,
+      activity_type: "quiz", score_percentage: 85, is_successful: true, created_at: "2026-11-24T04:00:00Z",
+      can_open_quest: index !== 5, is_exam: index === 5,
+    })),
+    by_topic:[...["Strings & files","General"].map(topic => ({language:"java",topic,attempts:1,average_score:40})),{language:"python",topic:"Loops",attempts:2,average_score:90}],
+    score_trend:[],
+    first_tries:[{activity_id:"a",title:"Intro",language:"python",created_at:"2026-11-05T00:00:00Z",score_percentage:40,passed:false},
+      {activity_id:"b",title:"Practice",language:"java",created_at:"2026-11-06T00:00:00Z",score_percentage:100,passed:true}],
     badges:[{code:"first",name:"First steps",description:"Finish one quest.",xp_bonus:5,icon_url:"/badge.svg"}],
   }});
   render(<ProfilePage/>);
-  expect((await screen.findByRole("link",{name:"Practise Strings & files"})).getAttribute("href")).toBe("/quests?concept=Strings%20%26%20files");
+  expect((await screen.findByRole("link",{name:"Practise Strings & files"})).getAttribute("href")).toBe("/quests?concept=Strings%20%26%20files&language=java");
+  expect(screen.getByText("Strings & files · Java")).toBeTruthy();
+  expect(screen.getByRole("list", { name: "What the shades mean" }).textContent).toContain("4 or more");
+  fireEvent.click(within(screen.getByRole("group", { name: "Topic language" })).getByRole("button", { name: "Python" }));
+  expect(screen.queryByText("Strings & files · Java")).toBeNull();
+  expect(screen.getByText("Loops · Python")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("group", { name: "Topic language" })).getByRole("button", { name: "All languages" }));
   expect(screen.queryByRole("link",{name:"Practise General"})).toBeNull();
   expect(screen.getByText("Finish one quest.")).toBeTruthy();
-  expect(screen.getByRole("figure",{name:/From 40% to 85% across 2 attempts/})).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Practice quiz 0" }).getAttribute("href")).toBe("/quiz/quiz-0");
+  expect(screen.queryByText("Practice quiz 5")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show 6 recent attempts" }));
+  expect(screen.getByText("Practice quiz 5")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Practice quiz 5" })).toBeNull();
+  // The chart's title is its takeaway; each first try reads passed or not passed yet without the picture.
+  expect(screen.getByRole("heading",{name:"1 of your last 2 first tries passed. Not enough data yet — based on 2."})).toBeTruthy();
+  expect(screen.getByText("● passed · ○ not passed yet")).toBeTruthy();
+  expect(screen.getAllByRole("cell").map(cell => cell.textContent)).toEqual(expect.arrayContaining(["not passed yet", "passed"]));
   fireEvent.click(screen.getByText("View as table"));
-  expect(screen.getByRole("table",{name:"Recent score trend"})).toBeTruthy();
+  expect(screen.getByRole("table",{name:"First-try score per activity"})).toBeTruthy();
 });

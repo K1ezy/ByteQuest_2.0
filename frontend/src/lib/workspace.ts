@@ -210,6 +210,7 @@ export interface FacultyDashboard {
     average_completion_percent: number;
     average_score: number | null;
     need_follow_up: number;
+    last_week?: { need_follow_up: number; active_7d: number };
     inactive_7d?: number;
     as_of?: string;
     latest_activity_title?: string | null;
@@ -238,6 +239,7 @@ export interface MaterialSummary {
   indexed_at: string | null;
   created_at: string | null;
   course_id?: string | null;
+  workshop_id?: string | null;
   draft_count: number;
   can_retry: boolean;
   versions?: { document_id: string; version_number: number; state: string; created_at: string | null; is_current: boolean }[];
@@ -322,6 +324,7 @@ export interface StudentPreview {
 
 export interface ActivityDetail {
   activity_id: string;
+  destination_workshop?: { id: string; name: string } | null;
   activity_type: "quiz" | "challenge";
   language?: "python" | "cpp" | "java";
   exam_only?: boolean;
@@ -336,6 +339,7 @@ export interface ActivityDetail {
   pass_mark_percent?: number | null;
   review_status: string;
   draft_state?: string;
+  publication_issues?: string[];
   state: string;
   judge0_verified: boolean;
   reviewed_by: string | null;
@@ -381,6 +385,10 @@ export interface ActivityListItem {
   topic_concept: string;
   state: "draft" | "scheduled" | "open" | "closed" | "archived";
   review_status: string;
+  draft_state?: string;
+  publication_issues?: string[];
+  exam_only?: boolean;
+  generated?: boolean;
   version_number: number;
   version_of: string | null;
   judge0_verified: boolean;
@@ -399,7 +407,7 @@ export interface ActivityList {
   items: ActivityListItem[];
   total: number;
   counts: Record<string, number>;
-  filters: { statuses: string[] };
+  filters: { statuses: string[]; materials?: { document_id: string; title: string }[] };
 }
 
 export interface PerformanceRow {
@@ -407,7 +415,7 @@ export interface PerformanceRow {
   pseudonym: string;
   username: string;
   display_name: string | null;
-  enrolled_language: string;
+  workshop_languages: string[];
   completed_count: number;
   total_activities: number;
   attempt_count: number;
@@ -424,6 +432,8 @@ export interface PerformanceResponse {
     average_score: number | null;
     average_completion_percent: number | null;
     need_follow_up: number;
+    /** The same counts one week earlier. */
+    last_week?: { need_follow_up: number; active_7d: number };
     inactive_7d?: number;
     as_of?: string;
     latest_activity_title?: string | null;
@@ -439,7 +449,7 @@ export interface StudentPerformance {
     pseudonym: string;
     username: string;
     display_name: string | null;
-    enrolled_language: string;
+    workshop_languages: string[];
     xp_points: number;
     current_level: number;
   };
@@ -516,10 +526,10 @@ export function rejectDraft(activityId: string, reason: string) {
   });
 }
 
-export function approveDraft(activityId: string) {
+export function approveDraft(activityId: string, contentVersion: number) {
   return apiRequest<{ message: string; review_status: string; published_at: string | null }>(
     `/faculty/drafts/${activityId}/approve`,
-    { method: "POST", body: JSON.stringify({ confirm: true, student_preview_confirmed: true }) },
+    { method: "POST", body: JSON.stringify({ confirm: true, student_preview_confirmed: true, content_version: contentVersion }) },
   );
 }
 
@@ -601,10 +611,10 @@ export function scheduleActivity(activityId: string, opensAt: string | null, clo
   });
 }
 
-export function publishActivity(activityId: string) {
+export function publishActivity(activityId: string, contentVersion: number) {
   return apiRequest<{ activity: ActivityDetail; message: string }>(`/faculty/activities/${activityId}/publish`, {
     method: "POST",
-    body: JSON.stringify({ confirm: true, preview_confirmed: true }),
+    body: JSON.stringify({ confirm: true, preview_confirmed: true, content_version: contentVersion }),
   });
 }
 
@@ -1007,9 +1017,20 @@ export interface TypeBreakdown {
 }
 
 export interface TopicBreakdown {
+  /** Topics are tracked per Workshop language: Loops in Python and Loops in Java are separate rows. */
+  language: ProgrammingLanguage;
   topic: string;
   attempts: number;
   average_score: number;
+}
+
+export interface FirstTry {
+  activity_id: string;
+  title: string;
+  language: ProgrammingLanguage;
+  created_at: string;
+  score_percentage: number;
+  passed: boolean;
 }
 
 export interface TrendPoint {
@@ -1072,6 +1093,10 @@ export interface StudentAnalytics {
   xp_into_level: number;
   xp_to_next_level: number;
   level_progress_percent: number;
+  quests_completed?: number;
+  /** Of quests_completed, how many passed on the first attempt. */
+  first_try_passes?: number;
+  quests_total?: number;
   active_days_30: number;
   current_streak: number;
   longest_streak: number;
@@ -1081,6 +1106,19 @@ export interface StudentAnalytics {
   by_type: TypeBreakdown[];
   by_topic: TopicBreakdown[];
   score_trend: TrendPoint[];
+  /** One point per activity: its first attempt, oldest first (the latest 20). */
+  first_tries?: FirstTry[];
+  recent_attempts?: {
+    attempt_id: string;
+    activity_id: string;
+    title: string | null;
+    activity_type: "quiz" | "challenge";
+    score_percentage: number;
+    is_successful: boolean;
+    created_at: string;
+    can_open_quest: boolean;
+    is_exam: boolean;
+  }[];
   exam_history: ExamHistoryEntry[];
   badges: BadgeEntry[];
   help_pattern?: HelpPattern;
@@ -1131,7 +1169,7 @@ export function updateMyProfile(body: { display_name?: string | null; bio?: stri
   return apiRequest<Profile>("/profile/me", { method: "PATCH", body: JSON.stringify(body) });
 }
 
-export function updateMyTrack(body: { enrolled_language: ProgrammingLanguage; year_level: number; semester: number }) {
+export function updateMyAcademicDetails(body: { year_level: number; semester: number }) {
   return apiRequest<Profile>("/profile/onboarding", { method: "PUT", body: JSON.stringify(body) });
 }
 

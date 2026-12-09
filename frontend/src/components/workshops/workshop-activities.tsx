@@ -1,7 +1,6 @@
 "use client";
 
-import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useShellProfile } from "@/components/app-shell";
 import { QuestCard } from "@/components/quest-card";
 import { Button, useApi } from "@/components/workspace/ui";
@@ -93,7 +92,7 @@ function ActivityEditor({ dialog, quests, topics, base, close, update }: {
 
 export function WorkshopActivities() {
   const { workshop, setWorkshop } = useWorkshop();
-  const { role, enrolled_language: language } = useShellProfile();
+  const { role } = useShellProfile();
   const base = `/workshops/${workshop.id}/activities`;
   const { data, error, loading, reload } = useApi<WorkshopQuest[]>(base, true);
   const [dialog, setDialog] = useState<ActivityDialog | null>(null);
@@ -115,7 +114,14 @@ export function WorkshopActivities() {
     indexes.set(link.activity_id, index);
   });
   const topics = [...groups.keys()].filter((topic) => topic !== null);
-  const examsLink = `${role === "admin" ? "/admin/teaching/exams" : "/instructor/exams"}?workshop=${workshop.id}`;
+
+  useEffect(() => {
+    if (!data || !window.location.hash.startsWith("#quest-")) return;
+    // The deep-linked card arrives after the Workshop and activity requests complete.
+    const card = document.getElementById(window.location.hash.slice(1));
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: "nearest" });
+  }, [data]);
 
   function closeMenu() {
     if (!addMenu.current) return;
@@ -158,7 +164,6 @@ export function WorkshopActivities() {
         <summary className="button button-primary">Add</summary>
         <div className="workshop-add-options">
           <Button onClick={() => { closeMenu(); setDialog({ kind: "add" }); }}>Published activity</Button>
-          <Link className="button button-outline" href={examsLink}>Exam</Link>
           <Button onClick={() => { closeMenu(); setDialog({ kind: "topic" }); }}>Topic</Button>
         </div>
       </details>}
@@ -175,8 +180,7 @@ export function WorkshopActivities() {
         const title = quest.title || quest.topic_concept;
         let availability = quest.is_closed ? "Closed for submissions" : undefined;
         if (role === "student" && !quest.can_open) {
-          if (language !== workshop.language) availability = "Switch to this workshop’s language track to open.";
-          else if (quest.opens_at) availability = `Opens ${workshopDateTime(quest.opens_at)}`;
+          if (quest.opens_at) availability = `Opens ${workshopDateTime(quest.opens_at)}`;
         }
         return <div className="workshop-activity-row" key={link.activity_id}>
           <QuestCard quest={quest} learner={quest.can_open} workshop availability={availability} />
