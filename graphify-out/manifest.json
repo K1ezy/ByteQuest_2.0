@@ -438,15 +438,15 @@
     "semantic_hash": ""
   },
   "backend/tests/test_ml_exam_features.py": {
-    "mtime": 1795489647.0292583,
-    "seen": 1795545913.9461555,
-    "ast_hash": "7ac28d887f537437e5ff9eec51191704",
+    "mtime": 1796703771.8248544,
+    "seen": 1796715012.6666362,
+    "ast_hash": "0c5e7a2ee18f7d95911af59c91896635",
     "semantic_hash": ""
   },
   "backend/tests/test_ml_export_consent.py": {
-    "mtime": 1795489638.3107471,
-    "seen": 1795545913.9461555,
-    "ast_hash": "cbaa940b8680f37c2ce4cc1493245ebc",
+    "mtime": 1796704086.7481174,
+    "seen": 1796715012.6666362,
+    "ast_hash": "743a541f541cb65716e115c33a6fecf4",
     "semantic_hash": ""
   },
   "backend/tests/test_monitoring.py": {
@@ -858,9 +858,9 @@
     "semantic_hash": ""
   },
   "frontend/src/components/chat/chat-conversation.tsx": {
-    "mtime": 1795572193.5720358,
-    "seen": 1795572358.2166495,
-    "ast_hash": "56350234d95203c05be88e276c07a53d",
+    "mtime": 1796703711.6343658,
+    "seen": 1796715012.7033153,
+    "ast_hash": "5fdd7cbe53c05fd87cd59aefe65e3a22",
     "semantic_hash": ""
   },
   "frontend/src/components/chat/chat-provider.test.tsx": {
@@ -1236,9 +1236,9 @@
     "semantic_hash": ""
   },
   "ml_pipeline/train_compare.py": {
-    "mtime": 1795489612.5611646,
-    "seen": 1795545913.947662,
-    "ast_hash": "b0c687646785cb77e6cfecf6867a3028",
+    "mtime": 1796704192.9409587,
+    "seen": 1796715012.7542543,
+    "ast_hash": "c5ca506ce7d7ea7411ddb90f805bdbb4",
     "semantic_hash": ""
   },
   ".design/review-report.md": {
@@ -1512,9 +1512,9 @@
     "semantic_hash": ""
   },
   "ml_pipeline/README.md": {
-    "mtime": 1795492847.5998614,
-    "seen": 1795545913.947662,
-    "ast_hash": "96d404820d8ec5d4b5a9a1dfdffad715",
+    "mtime": 1796704053.5090382,
+    "seen": 1796715012.7829907,
+    "ast_hash": "2d6a7af0695da73fbd717cc0b0704cfc",
     "semantic_hash": ""
   },
   "tasks/plan.md": {
@@ -2430,9 +2430,9 @@
     "semantic_hash": ""
   },
   "AGENTS.md": {
-    "mtime": 1795858285.9884703,
-    "seen": 1795858326.2260718,
-    "ast_hash": "3b2e31b685b6c4bff1fcba531182d4d2",
+    "mtime": 1795884927.6919248,
+    "seen": 1796715012.7602625,
+    "ast_hash": "ca348f64517e15263f086a8ed5e5243f",
     "semantic_hash": ""
   },
   "docs/BYTEQUEST_LIVE_DEPLOYMENT_STACK.md": {
@@ -2586,9 +2586,9 @@
     "semantic_hash": ""
   },
   "docs/BYTEQUEST_SYSTEM_STATUS_2026-11-21.md": {
-    "mtime": 1795883419.9314108,
-    "seen": 1795883448.8204653,
-    "ast_hash": "cc2e8b4e627038403adc0383de973b2f",
+    "mtime": 1796715001.981773,
+    "seen": 1796715012.763801,
+    "ast_hash": "b3f8d671e25c3a3f90809974df22314f",
     "semantic_hash": ""
   },
   "docs/ML_IMPROVEMENT_PLAN.md": {
@@ -2880,9 +2880,9 @@
     "semantic_hash": ""
   },
   "backend/scripts/export_ml_dataset.py": {
-    "mtime": 1795489638.3097517,
-    "seen": 1795545913.9461555,
-    "ast_hash": "c78bd7f71a25e0a8719121344f2148a0",
+    "mtime": 1796704192.938875,
+    "seen": 1796715012.6591098,
+    "ast_hash": "8a3de179c0661bdea8f057716bd213f6",
     "semantic_hash": ""
   },
   "backend/scripts/seed_local_ml_scenario.py": {
@@ -3036,9 +3036,9 @@
     "semantic_hash": ""
   },
   "frontend/layout-tests/chat-pdf-attachment.layout.ts": {
-    "mtime": 1795841203.5726657,
-    "seen": 1795841535.3596597,
-    "ast_hash": "45c8663344dc0bd6a963cd41eff8908e",
+    "mtime": 1796703711.641368,
+    "seen": 1796715012.670638,
+    "ast_hash": "16bf86fb67b3ef0129f277633ec29e3b",
     "semantic_hash": ""
   },
   "GLOSSARY.md": {
@@ -3180,9 +3180,9 @@
     "semantic_hash": ""
   },
   "docs/handoff/CODEX_CHECKPOINT_2026-11-28.md": {
-    "mtime": 1795858283.8793063,
-    "seen": 1795858326.2370741,
-    "ast_hash": "7005cc015f41f5c6fdc381f641fc74b4",
+    "mtime": 1795884927.5993395,
+    "seen": 1796715012.770802,
+    "ast_hash": "716dd5379c88672218542e93b3a1aa1b",
     "semantic_hash": ""
   },
   ".scratch/insight-clarity/issues/01-topic-averages-per-language.md": {
@@ -3234,9 +3234,9 @@
     "semantic_hash": ""
   },
   ".scratch/insight-clarity/issues/09-layout-tests-and-wrap-up.md": {
-    "mtime": 1795861977.4905443,
-    "seen": 1795862611.7694468,
-    "ast_hash": "bb14300e974a8b388032128e261534aa",
+    "mtime": 1795883449.8815286,
+    "seen": 1796715012.757262,
+    "ast_hash": "44f7ccb18c0602004b55330b1f7720c5",
     "semantic_hash": ""
   },
   ".scratch/insight-clarity/spec.md": {
@@ -3279,6 +3279,12 @@
     "mtime": 1795883193.3903584,
     "seen": 1795883448.7267246,
     "ast_hash": "5204f909312caa41b2e3f698a4aab9c8",
+    "semantic_hash": ""
+  },
+  "backend/scripts/pilot_roster.py": {
+    "mtime": 1796703892.657019,
+    "seen": 1796715012.6591098,
+    "ast_hash": "0ffa06cfa30093b74a16e1c755e88a8e",
     "semantic_hash": ""
   }
 }
