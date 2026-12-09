@@ -29,13 +29,14 @@ from app.models.entities import (
     Profile,
     ReviewState,
 )
-from app.services.attempt_visibility import activity_has_opened, learner_visible_attempt_clause
+from app.services.attempt_visibility import learner_visible_attempt_clause
 from app.services.course_access import (
     require_course_instructor,
     resolve_workspace_course,
 )
 from app.services.ml_predictor.consent import consented_student_ids
 from app.services.ml_predictor.demo_predictions import local_demo_predictions
+from app.services.ml_predictor.targets import visible_open_course_challenges_by_student
 from app.services.ml_predictor.thresholds import (
     ADVANCE_PROBABILITY,
     DECISION_THRESHOLD,
@@ -235,6 +236,7 @@ def _snapshot(
         predictions_by_student[prediction.student_id].append(prediction)
 
     consented = consented_student_ids(db, student_ids)
+    visible_challenges = visible_open_course_challenges_by_student(db, student_ids, course.id)
     readiness = forecast_readiness(request)
     ready = readiness["forecasts_available"]
     active_version = readiness["active_model_version"]
@@ -262,9 +264,8 @@ def _snapshot(
             (
                 activity
                 for activity in activities
-                if activity.id not in successful[student.id]
-                and activity.activity_type == ActivityKind.challenge
-                and activity_has_opened(activity)  # same rule next_course_activity applies
+                if activity.id in visible_challenges[student.id]
+                and activity.id not in successful[student.id]
             ),
             None,
         )

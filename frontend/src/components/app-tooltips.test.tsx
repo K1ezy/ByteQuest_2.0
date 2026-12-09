@@ -106,3 +106,20 @@ it("opens plain-text help on tap and leaves a link's native long press alone", (
   expect(screen.queryByRole("tooltip")).toBeNull();
   expect(fireEvent.contextMenu(link)).toBe(true);
 });
+
+it("keeps a keyboard-focused tooltip visible when focus triggers a scroll into view", () => {
+  render(<>
+    <span tabIndex={0} data-tooltip="Number of graded attempts before this assignment.">Prior Attempt Count</span>
+    <AppTooltips />
+  </>);
+  const label = screen.getByText("Prior Attempt Count");
+  vi.spyOn(label, "matches").mockImplementation((selector: string) => selector === ":focus-visible");
+  vi.spyOn(label, "getBoundingClientRect").mockReturnValue({
+    top: 120, bottom: 144, left: 200, right: 320, width: 120, height: 24, x: 200, y: 120, toJSON: () => ({}),
+  });
+  fireEvent.focusIn(label);
+  expect(screen.getByRole("tooltip").textContent).toBe("Number of graded attempts before this assignment.");
+
+  fireEvent.scroll(document);
+  expect(screen.getByRole("tooltip").textContent).toBe("Number of graded attempts before this assignment.");
+});

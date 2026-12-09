@@ -197,6 +197,23 @@ export function AppTooltips() {
       }
     }
 
+    function onScroll() {
+      if (active) {
+        if (active === focused && active.isConnected) {
+          const rect = active.getBoundingClientRect();
+          if (rect.bottom > 0 && rect.top < window.innerHeight) {
+            show(active);
+            return;
+          }
+        }
+        hovered = null;
+        hide();
+      } else if (hovered && !hovered.matches(":hover")) {
+        hovered = null;
+        window.clearTimeout(showTimer);
+      }
+    }
+
     const listeners = new AbortController();
     const signal = listeners.signal;
     document.addEventListener("pointerover", onPointerOver, { signal });
@@ -210,7 +227,7 @@ export function AppTooltips() {
     document.addEventListener("focusin", onFocusIn, { signal });
     document.addEventListener("focusout", onFocusOut, { signal });
     window.addEventListener("keydown", onKeyDown, { capture: true, signal });
-    document.addEventListener("scroll", hide, { capture: true, signal });
+    document.addEventListener("scroll", onScroll, { capture: true, signal });
     window.addEventListener("resize", hide, { signal });
     return () => {
       listeners.abort();

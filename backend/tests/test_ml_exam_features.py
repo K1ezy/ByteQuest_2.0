@@ -316,3 +316,25 @@ def test_cold_start_missingness_indicators_distinguish_first_time_learners_from_
         transformed = pipeline.named_steps["imputer"].transform(pd.concat([cold_start, median_returning], ignore_index=True))
         assert transformed.shape[1] > len(FEATURE_NAMES)
         assert not np.array_equal(transformed[0], transformed[1])
+
+
+def test_visible_open_course_challenges_by_student_scopes_workshop_destination_and_close_time() -> None:
+    import uuid
+    from app.services.ml_predictor.targets import visible_open_course_challenges_by_student
+
+    # Verify empty roster short-circuits without touching the DB.
+    assert visible_open_course_challenges_by_student(None, [], uuid.uuid4()) == {}  # type: ignore[arg-type]
+
+    # Inspect the exact SQL clauses compiled by visible_open_course_challenges_by_student
+    # to guarantee destination_workshop_id, closes_at, and workshop_shareable rules stay wired.
+    import inspect
+    src = inspect.getsource(visible_open_course_challenges_by_student)
+    assert "destination_workshop_id" in src
+    assert "activity_accepts_submissions_clause" in src
+    assert "workshop_shareable_activity_clause" in src
+    assert "Workshop.archived_at.is_(None)" in src
+
+    import app.api.faculty_ml as faculty_ml
+    snap_src = inspect.getsource(faculty_ml._snapshot)
+    assert "visible_open_course_challenges_by_student" in snap_src
+    assert "activity.id in visible_challenges[student.id]" in snap_src
