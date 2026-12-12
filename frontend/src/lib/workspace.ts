@@ -360,7 +360,7 @@ export interface ActivityDetail {
   starter_code?: string | null;
   reference_solution_code?: string | null;
   test_cases?: TestCasePayload[];
-  quiz_questions?: { questions: { id: string; prompt: string; options: { key: string; text: string }[]; correct_answer: string }[] } | null;
+  quiz_questions?: { questions: { id: string; prompt: string; options: { key: string; text: string }[]; correct_answer: string; explanation?: string | null }[] } | null;
   verification_log?: Record<string, unknown>;
   attempt_count?: number;
   grading_locked?: boolean;

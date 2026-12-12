@@ -1,10 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useShellProfile } from "@/components/app-shell";
 import { BadgeUnlockBanner } from "@/components/badge-unlock-banner";
+import { SuccessCelebration } from "@/components/success-celebration";
 import { apiRequest, getErrorMessage } from "@/lib/api";
+import { celebrationFor } from "@/lib/celebration";
+import { quizDraftKey, readQuizDraft } from "@/lib/practice-drafts";
 import type { Quest, QuizQuestion } from "@/lib/types";
 import type { UnlockedBadgeDetail } from "@/lib/workspace";
 
@@ -12,11 +15,18 @@ import type { UnlockedBadgeDetail } from "@/lib/workspace";
 const QUIZ_PASS_PERCENT = 75;
 
 interface QuizResult {
+  attempt_id?: string;
   score_percentage: number;
   is_successful: boolean;
   xp_awarded: number;
   correct_answers: number;
   total_questions: number;
+  question_feedback?: {
+    question_id: string;
+    selected_option_key: string | null;
+    is_correct: boolean;
+    explanation: string | null;
+  }[];
   attempt_number?: number;
   new_total_xp?: number;
   new_level?: number;
@@ -37,12 +47,20 @@ export default function QuizView({ activityId }: { activityId: string }) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [isReviewing, setIsReviewing] = useState(false);
-  const [result, setResult] = useState<QuizResult | null>(null);
+  const [showAttemptReview, setShowAttemptReview] = useState(false);
+  const [result, setResult] = useState<(QuizResult & { submittedAt: number }) | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [isError, setIsError] = useState(false);
-  const promptHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const focusHeadingOnMount = useRef(false);
+  const focusHeading = useCallback((heading: HTMLHeadingElement | null) => {
+    if (heading && focusHeadingOnMount.current) {
+      focusHeadingOnMount.current = false;
+      heading.focus();
+    }
+  }, []);
+  const resultRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -62,14 +80,13 @@ export default function QuizView({ activityId }: { activityId: string }) {
         }
         setQuest(target);
 
-        // Restore saved in-progress answers if available
-        try {
-          const savedAnswers = window.sessionStorage.getItem(`bytequest:quiz-answers:${target.id}`);
-          if (savedAnswers) {
-            setAnswers(JSON.parse(savedAnswers));
-          }
-        } catch {
-          // ignore storage error
+        const questions = target.quiz_questions ?? [];
+        const savedAnswers = readQuizDraft(target.id, questions);
+        if (Object.keys(savedAnswers).length > 0) {
+          const unanswered = questions.findIndex(({ id }) => !Object.hasOwn(savedAnswers, id));
+          setAnswers(savedAnswers);
+          setCurrentQuestionIndex(Math.max(0, unanswered));
+          setIsReviewing(unanswered === -1);
         }
       } catch (error) {
         if (active) {
@@ -91,7 +108,7 @@ export default function QuizView({ activityId }: { activityId: string }) {
       const next = { ...prev, [questionId]: optionKey };
       if (quest) {
         try {
-          window.sessionStorage.setItem(`bytequest:quiz-answers:${quest.id}`, JSON.stringify(next));
+          window.sessionStorage.setItem(quizDraftKey(quest.id), JSON.stringify(next));
         } catch {
           // ignore
         }
@@ -103,9 +120,9 @@ export default function QuizView({ activityId }: { activityId: string }) {
 
   function handleNextQuestion() {
     if (!quest?.quiz_questions) return;
+    focusHeadingOnMount.current = true;
     if (currentQuestionIndex < quest.quiz_questions.length - 1) {
       setCurrentQuestionIndex((prev) => prev + 1);
-      promptHeadingRef.current?.focus();
     } else {
       setIsReviewing(true);
     }
@@ -113,14 +130,20 @@ export default function QuizView({ activityId }: { activityId: string }) {
 
   function handlePrevQuestion() {
     if (currentQuestionIndex > 0) {
+      focusHeadingOnMount.current = true;
       setCurrentQuestionIndex((prev) => prev - 1);
-      promptHeadingRef.current?.focus();
     }
   }
 
   function jumpToQuestion(index: number) {
+    focusHeadingOnMount.current = true;
     setCurrentQuestionIndex(index);
     setIsReviewing(false);
+  }
+
+  function reviewAnswers() {
+    focusHeadingOnMount.current = true;
+    setIsReviewing(true);
   }
 
   async function handleSubmitQuiz() {
@@ -129,8 +152,8 @@ export default function QuizView({ activityId }: { activityId: string }) {
     const unanswered = questions.filter((q) => !answers[q.id]);
     if (unanswered.length > 0) {
       setIsError(true);
-      setMessage(`Please answer all questions before submitting. ${unanswered.length} question(s) remaining.`);
-      setIsReviewing(true);
+      setMessage(`Please answer all questions before submitting. ${unanswered.length} remaining.`);
+      if (!isReviewing) reviewAnswers();
       return;
     }
 
@@ -145,18 +168,14 @@ export default function QuizView({ activityId }: { activityId: string }) {
           answers,
         }),
       });
-      setResult(response);
+      focusHeadingOnMount.current = true;
+      setResult({ ...response, submittedAt: performance.timeOrigin + performance.now() });
       setQuest((current) => current && { ...current, is_completed: current.is_completed || response.is_successful });
       try {
-        window.sessionStorage.removeItem(`bytequest:quiz-answers:${quest.id}`);
+        window.sessionStorage.removeItem(quizDraftKey(quest.id));
       } catch {
         // ignore
       }
-      setMessage(
-        response.is_successful
-          ? `Quiz complete! Score: ${response.score_percentage}% (${response.correct_answers}/${response.total_questions} correct). +${response.xp_awarded} XP awarded.`
-          : `Score: ${response.score_percentage}% (${response.correct_answers}/${response.total_questions} correct). Review the concept and try again.`
-      );
     } catch (error) {
       setIsError(true);
       setMessage(getErrorMessage(error));
@@ -166,15 +185,17 @@ export default function QuizView({ activityId }: { activityId: string }) {
   }
 
   function handleRetryQuiz() {
+    focusHeadingOnMount.current = true;
     setAnswers({});
     setResult(null);
+    setShowAttemptReview(false);
     setCurrentQuestionIndex(0);
     setIsReviewing(false);
     setMessage("");
     setIsError(false);
     if (quest) {
       try {
-        window.sessionStorage.removeItem(`bytequest:quiz-answers:${quest.id}`);
+        window.sessionStorage.removeItem(quizDraftKey(quest.id));
       } catch {
         // ignore
       }
@@ -182,15 +203,25 @@ export default function QuizView({ activityId }: { activityId: string }) {
   }
 
   const questions: QuizQuestion[] = quest?.quiz_questions ?? [];
+  const attemptFeedback = new Map(result?.question_feedback?.map((feedback) => [feedback.question_id, feedback]));
+  const reviewedQuestions = questions.filter((question) => attemptFeedback.has(question.id));
+  function openAttemptReview(open: boolean) {
+    focusHeadingOnMount.current = true;
+    setShowAttemptReview(open);
+  }
   const currentQuestion: QuizQuestion | undefined = questions[currentQuestionIndex];
   const answeredCount = questions.filter((q) => Boolean(answers[q.id])).length;
   const unansweredCount = questions.length - answeredCount;
+  const nextUnansweredIndex = questions.findIndex((question) => !answers[question.id]);
   const currentActivityIndex = trackActivities.findIndex((a) => a.id === activityId);
   const prevActivity = currentActivityIndex > 0 ? trackActivities[currentActivityIndex - 1] : null;
   const nextActivity =
     currentActivityIndex >= 0 && currentActivityIndex < trackActivities.length - 1
       ? trackActivities[currentActivityIndex + 1]
       : null;
+  const nextPracticeActivity = currentActivityIndex < 0 ? undefined : trackActivities
+    .slice(currentActivityIndex + 1)
+    .find((activity) => !activity.is_closed && !activity.is_completed);
 
   return (
     <div className="page-shell quiz-page">
@@ -250,25 +281,54 @@ export default function QuizView({ activityId }: { activityId: string }) {
         </section>
       ) : quest && (
         <div className="quiz-activity-container">
-          {message && <p className={`notice ${isError ? "error" : ""}`} role="status">{message}</p>}
+          {message && <p className={`notice ${isError ? "error" : ""}`} role={isError ? "alert" : "status"}>{message}</p>}
 
           {/* Result Summary View */}
-          {result ? (
-            <section className="panel quiz-step-card" aria-live="polite">
-              <div className="quiz-step-header">
-                <span className="eyebrow-label">QUIZ RESULTS</span>
-                <span className={`tag ${result.is_successful ? "pass" : ""}`}>
-                  {result.is_successful ? "PASSED" : "NEEDS PRACTICE"}
-                </span>
+          {result && showAttemptReview ? (
+            <section className="panel quiz-step-card" aria-labelledby="quiz-attempt-review-heading">
+              <h2 id="quiz-attempt-review-heading" ref={focusHeading} tabIndex={-1}>Attempt review</h2>
+              <ol className="quiz-attempt-questions">
+                {reviewedQuestions.map((question) => {
+                  const feedback = attemptFeedback.get(question.id)!;
+                  const selected = question.options.find((option) => option.key === feedback.selected_option_key);
+                  return (
+                    <li key={question.id} className="quiz-attempt-question">
+                      <h3>{question.prompt}</h3>
+                      <p className={`tag ${feedback.is_correct ? "pass" : ""}`}>
+                        {feedback.selected_option_key === null ? "Unanswered" : feedback.is_correct ? "Correct" : "Incorrect"}
+                      </p>
+                      {feedback.selected_option_key !== null && (
+                        <p>Your answer <strong>{selected ? `${selected.key}. ${selected.text}` : feedback.selected_option_key}</strong></p>
+                      )}
+                      {feedback.explanation && <p className="quiz-attempt-explanation">{feedback.explanation}</p>}
+                    </li>
+                  );
+                })}
+              </ol>
+              <div className="form-actions">
+                <button type="button" className="button button-primary" onClick={handleRetryQuiz}>Retry quiz</button>
+                <button type="button" className="button button-outline" onClick={() => openAttemptReview(false)}>Back to results</button>
               </div>
-              <h2>{result.is_successful ? "Great work!" : "Keep practicing"}</h2>
+            </section>
+          ) : result ? (
+            <section ref={resultRef} className="panel quiz-step-card" aria-labelledby="quiz-result-heading">
+              <div className="quiz-step-header quiz-outcome-heading">
+                <h2 id="quiz-result-heading" ref={focusHeading} tabIndex={-1}>
+                  {result.is_successful ? "Quiz passed" : "Quiz not passed"} · {result.correct_answers} of {result.total_questions} correct
+                </h2>
+                <SuccessCelebration
+                  celebrationKey={`quiz:${result.attempt_id ?? `${quest.id}:${result.submittedAt}`}`}
+                  {...celebrationFor(result)}
+                  originRef={resultRef}
+                />
+              </div>
               <p className="panel-subtitle">
-                You scored <strong>{result.score_percentage}%</strong> ({result.correct_answers} of {result.total_questions} questions correct).
+                Score <strong>{result.score_percentage}%</strong>.
                 {result.xp_awarded > 0
-                  ? ` +${result.xp_awarded} XP awarded!`
+                  ? ` +${result.xp_awarded} XP earned.`
                   : result.is_successful
-                    ? " Completion XP was previously recorded."
-                    : ` Score ${QUIZ_PASS_PERCENT}% or higher to complete this quest and earn its XP.`}
+                    ? " You already earned the completion XP."
+                    : ` Pass mark ${QUIZ_PASS_PERCENT}%.`}
               </p>
 
               {result.level_up && result.new_level ? (
@@ -282,17 +342,24 @@ export default function QuizView({ activityId }: { activityId: string }) {
               />
 
               <div className="form-actions">
-                <button type="button" className="button button-primary" onClick={handleRetryQuiz}>
-                  Retry quiz
-                </button>
-                {nextActivity && (
-                  <Link href={getActivityHref(nextActivity)} className="button button-outline">
-                    Next activity ({nextActivity.title || nextActivity.topic_concept}) →
+                {result.is_successful && (
+                  <Link href={nextPracticeActivity ? getActivityHref(nextPracticeActivity) : "/quests"} className="button button-primary">
+                    {nextPracticeActivity
+                      ? `Next activity: ${nextPracticeActivity.title || nextPracticeActivity.topic_concept}`
+                      : "Back to Quest Map"}
                   </Link>
                 )}
-                <Link href="/quests" className="button button-quiet">
-                  Return to quest map
-                </Link>
+                <button type="button" className={`button ${result.is_successful ? "button-outline" : "button-primary"}`} onClick={handleRetryQuiz}>
+                  Retry quiz
+                </button>
+                {reviewedQuestions.length > 0 && (
+                  <button type="button" className="button button-outline" onClick={() => openAttemptReview(true)}>
+                    Review this attempt
+                  </button>
+                )}
+                {(!result.is_successful || nextPracticeActivity) && (
+                  <Link href="/quests" className="button button-quiet">Back to Quest Map</Link>
+                )}
               </div>
             </section>
           ) : isReviewing ? (
@@ -304,7 +371,7 @@ export default function QuizView({ activityId }: { activityId: string }) {
                   {answeredCount} of {questions.length} answered
                 </span>
               </div>
-              <h2 id="review-heading" style={{ margin: 0 }}>Review before submitting</h2>
+              <h2 id="review-heading" ref={focusHeading} tabIndex={-1} style={{ margin: 0 }}>Review before submitting</h2>
               <p className="panel-subtitle" style={{ margin: 0 }}>
                 Check your selected answers below. Click any question to change your choice.
               </p>
@@ -353,13 +420,18 @@ export default function QuizView({ activityId }: { activityId: string }) {
                 <button
                   type="button"
                   className="button button-outline"
-                  onClick={() => setIsReviewing(false)}
+                  onClick={() => jumpToQuestion(currentQuestionIndex)}
                 >
                   ← Back to questions
                 </button>
+                {nextUnansweredIndex !== -1 && (
+                  <button type="button" className="button button-primary" onClick={() => jumpToQuestion(nextUnansweredIndex)}>
+                    Answer next unanswered question
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="button button-primary"
+                  className={`button ${unansweredCount > 0 ? "button-outline" : "button-primary"}`}
                   disabled={submitting || unansweredCount > 0}
                   onClick={() => void handleSubmitQuiz()}
                 >
@@ -379,7 +451,7 @@ export default function QuizView({ activityId }: { activityId: string }) {
                 </span>
               </div>
 
-              <h2 id="question-prompt" className="quiz-question-prompt" ref={promptHeadingRef} tabIndex={-1}>
+              <h2 key={currentQuestion.id} id="question-prompt" className="quiz-question-prompt" ref={focusHeading} tabIndex={-1}>
                 {currentQuestion.prompt}
               </h2>
 
@@ -413,19 +485,17 @@ export default function QuizView({ activityId }: { activityId: string }) {
                   ← Previous question
                 </button>
                 <div className="quiz-nav-group">
-                  <button
-                    type="button"
-                    className="button button-quiet small"
-                    onClick={() => setIsReviewing(true)}
-                  >
-                    Review all ({answeredCount}/{questions.length})
-                  </button>
+                  {currentQuestionIndex < questions.length - 1 && (
+                    <button type="button" className="button button-quiet small" onClick={reviewAnswers}>
+                      Review all ({answeredCount}/{questions.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="button button-primary"
                     onClick={handleNextQuestion}
                   >
-                    {currentQuestionIndex < questions.length - 1 ? "Next question →" : "Review answers →"}
+                    {currentQuestionIndex < questions.length - 1 ? "Next question" : "Review answers"}
                   </button>
                 </div>
               </div>

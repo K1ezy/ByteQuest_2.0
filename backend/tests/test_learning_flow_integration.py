@@ -539,6 +539,65 @@ def test_quiz_submission_succeeds_without_a_second_database_connection(flow, mon
     assert response.json()["is_successful"] is True
 
 
+def test_quiz_submission_returns_review_of_submitted_choices_without_an_answer_key(flow):
+    client, new_session, users = flow
+    with new_session() as db:
+        activity_id = _quiz(db, users["instructor"])
+        activity = db.get(LearningActivity, activity_id)
+        activity.review_status = ReviewState.published
+        questions = activity.quiz_questions_json["questions"]
+        activity.quiz_questions_json = {"questions": [
+            {**questions[0], "explanation": "Trace how range stops before its upper bound."},
+            *questions[1:],
+        ]}
+        _share_with_fixture_class(db, activity)
+        db.commit()
+
+    student = _token(users["student"])
+    public = client.get("/api/v1/quests", headers=student)
+    assert public.status_code == 200
+    quiz = next(row for row in public.json() if row["id"] == str(activity_id))
+    assert "correct_answer" not in quiz["quiz_questions"][0]
+    assert "explanation" not in quiz["quiz_questions"][0]
+
+    response = client.post("/api/v1/quests/submit-quiz", headers=student, json={
+        "activity_id": str(activity_id), "answers": {"q1": "b", "q2": "A"},
+    })
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["correct_answers"] == 1
+    assert data["question_feedback"] == [
+        {"question_id": "q1", "selected_option_key": "B", "is_correct": False,
+         "explanation": "Trace how range stops before its upper bound."},
+        {"question_id": "q2", "selected_option_key": "A", "is_correct": True, "explanation": None},
+        {"question_id": "q3", "selected_option_key": None, "is_correct": False, "explanation": None},
+    ]
+
+
+def test_quest_map_reports_saved_coding_work_without_returning_source(flow):
+    client, new_session, users = flow
+    with new_session() as db:
+        activity_id = _challenge(db, users["instructor"])
+        activity = db.get(LearningActivity, activity_id)
+        activity.review_status = ReviewState.published
+        _share_with_fixture_class(db, activity)
+        db.commit()
+
+    student = _token(users["student"])
+    def challenge_card(headers):
+        response = client.get("/api/v1/quests", headers=headers)
+        assert response.status_code == 200
+        assert "private learner draft" not in response.text
+        return next(row for row in response.json() if row["id"] == str(activity_id))
+
+    assert challenge_card(student)["has_code_draft"] is False
+    saved = client.put(f"/api/v1/pilot/drafts/{activity_id}", headers=student,
+                       json={"source_code": "# private learner draft"})
+    assert saved.status_code == 200
+    assert challenge_card(student)["has_code_draft"] is True
+    assert challenge_card(_token(users["instructor"]))["has_code_draft"] is False
+
+
 def test_quiz_submission_respects_course_access_and_schedule(flow):
     client, new_session, users = flow
     with new_session() as db:

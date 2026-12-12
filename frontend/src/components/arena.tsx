@@ -7,9 +7,12 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useShellProfile } from "@/components/app-shell";
 import { ConfirmDialog, StatusChip } from "@/components/workspace/ui";
+import { ARENA_RESULTS_HREF, ArenaSectionNavigation, focusArenaSection } from "@/components/arena-section-navigation";
 import { ApiError, apiRequest, getErrorMessage } from "@/lib/api";
+import { exampleFailure } from "@/lib/coding-feedback";
 import { splitProblemStatement } from "@/lib/problem-statement";
 import { newRequestId } from "@/lib/network";
+import { draftKey, readLocalDraft } from "@/lib/practice-drafts";
 import type { Evaluation, EvaluationTestResult, Quest } from "@/lib/types";
 
 const Editor = dynamic(() => import("@monaco-editor/react"), {
@@ -28,21 +31,6 @@ function subscribeToTouchEditor(onChange: () => void) {
 
 function usesTouchEditor() {
   return window.matchMedia?.(TOUCH_EDITOR_QUERY).matches ?? false;
-}
-
-function draftKey(userId: string, activityId: string): string {
-  return `bytequest:draft:${userId}:${activityId}`;
-}
-
-function readLocalDraft(userId: string, activityId: string): string | null {
-  try {
-    const raw = window.localStorage.getItem(draftKey(userId, activityId));
-    if (!raw) return null;
-    const value: unknown = JSON.parse(raw);
-    if (typeof value === "object" && value !== null && "source_code" in value &&
-        typeof value.source_code === "string" && value.source_code.length <= 50_000) return value.source_code;
-  } catch { /* Storage may be blocked or contain an invalid older entry. */ }
-  return null;
 }
 
 function writeLocalDraft(userId: string, activityId: string, code: string): void {
@@ -112,34 +100,28 @@ function savedAt(): string {
   return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-// Judge0 reports Python syntax errors as runtime errors; the traceback says what really happened.
-const PYTHON_SYNTAX_ERROR = /^(SyntaxError|IndentationError|TabError)\b/m;
-
 function caseVerdict(test: EvaluationTestResult): string {
   if (test.passed) return "Passed";
-  if (test.error_category === "syntax_error") return "Compile error";
-  if (PYTHON_SYNTAX_ERROR.test(test.stderr || "")) return "Syntax error";
-  if (test.error_category === "runtime_error") return "Runtime error";
-  if (test.error_category === "timeout") return "Time limit exceeded";
-  if (test.error_category === "logic_error") return "Wrong answer";
-  return test.status_description || "Did not pass";
+  switch (exampleFailure(test)) {
+    case "compile": return "Compile error";
+    case "syntax": return "Syntax error";
+    case "runtime": return "Runtime error";
+    case "timeout": return "Time limit exceeded";
+    case "output": return "Wrong answer";
+    default: return test.status_description || "Did not pass";
+  }
 }
 
 function nextStep(test: EvaluationTestResult | undefined): string {
   if (!test) return "Check your code, then run the sample again.";
-  if (test.compile_output || test.error_category === "syntax_error") {
-    return "Read the compiler message below. Its line number points to where your code needs fixing.";
+  switch (exampleFailure(test)) {
+    case "compile": return "Read the compiler message below. Its line number points to where your code needs fixing.";
+    case "syntax": return "Python couldn't read your code. Check the line in the error message, and the line just above it, for a missing bracket, colon, or quote.";
+    case "runtime": return "Your program stopped with an error. Read the last line of the error message, fix that line, and run again.";
+    case "timeout": return "Your program took too long. Look for a loop that never ends or input that is read the wrong way.";
+    case "output": return "Compare the expected output with yours, fix the difference, and run the sample again.";
+    default: return "Check your code, then run the sample again.";
   }
-  if (PYTHON_SYNTAX_ERROR.test(test.stderr || "")) {
-    return "Python couldn't read your code. Check the line in the error message, and the line just above it, for a missing bracket, colon, or quote.";
-  }
-  if (test.error_category === "runtime_error") {
-    return "Your program stopped with an error. Read the last line of the error message, fix that line, and run again.";
-  }
-  if (test.error_category === "timeout") {
-    return "Your program took too long. Look for a loop that never ends or input that is read the wrong way.";
-  }
-  return "Compare the expected output with yours, fix the difference, and run the sample again.";
 }
 
 function OutputBlock({ label, text, empty, tone }: { label: string; text?: string; empty?: string; tone?: "error" }) {
@@ -176,7 +158,7 @@ export default function Arena({ activityId }: { activityId: string }) {
   const savingRef = useRef(false);
   const [result, setResult] = useState<SubmissionResponse | null>(null);
   const [resultCode, setResultCode] = useState("");
-  const [runError, setRunError] = useState("");
+  const [runError, setRunError] = useState<{ kind: "sample" | "submission"; message: string } | null>(null);
   const [sending, setSending] = useState<"run" | "submit" | "">("");
   const [sampleRun, setSampleRun] = useState<SampleRun | null>(null);
   const [sampleStatus, setSampleStatus] = useState("");
@@ -260,8 +242,9 @@ export default function Arena({ activityId }: { activityId: string }) {
           timer = setTimeout(checkStatus, Math.max(6000, (error.retryAfterSeconds ?? 0) * 1000));
           return;
         }
-        setRunError(getErrorMessage(error));
-        setAnnouncement(`Sample run failed: ${getErrorMessage(error)}`);
+        const message = getErrorMessage(error);
+        setRunError({ kind: "sample", message });
+        setAnnouncement(`Sample run failed: ${message}`);
       }
       removeStoredRun(run.key);
       setSampleRun(null);
@@ -464,13 +447,14 @@ export default function Arena({ activityId }: { activityId: string }) {
   }
 
   async function runCode(dryRun: boolean) {
-    if (!quest || !userId || !sampleKey || busy || submissionRequest.current) return;
+    if (!quest || !userId || !sampleKey || !draftLoaded || !code.trim() || (!dryRun && quest.is_closed)
+      || busy || submissionRequest.current) return;
     const request = new AbortController();
     submissionRequest.current = request;
     setSending(dryRun ? "run" : "submit");
     setSampleStatus(dryRun ? "Sending sample run" : "");
     setResult(null);
-    setRunError("");
+    setRunError(null);
     setAiHint("");
     setAiError("");
     setCopyState("");
@@ -516,7 +500,7 @@ export default function Arena({ activityId }: { activityId: string }) {
     } catch (error) {
       if (request.signal.aborted) return;
       const reason = getErrorMessage(error);
-      setRunError(reason);
+      setRunError({ kind: dryRun ? "sample" : "submission", message: reason });
       setAnnouncement(`${dryRun ? "Sample run" : "Submission"} failed: ${reason}`);
     }
     finally {
@@ -674,12 +658,7 @@ export default function Arena({ activityId }: { activityId: string }) {
             : ""}
       </p>
 
-      {/* Shown only when the layout stacks: the editor then sits below the problem. */}
-      <nav className="arena-jump" aria-label="Jump to section">
-        <a href="#arena-problem-title">Problem</a>
-        <a href="#arena-editor">Editor</a>
-        <a href="#arena-results-title">Results</a>
-      </nav>
+      <ArenaSectionNavigation />
 
       <div className="arena-workspace">
         <section className="arena-brief" aria-labelledby="arena-title">
@@ -721,7 +700,7 @@ export default function Arena({ activityId }: { activityId: string }) {
           </header>
 
           <section className="arena-section" aria-labelledby="arena-problem-title">
-            <h2 id="arena-problem-title">Problem</h2>
+            <h2 id="arena-problem-title" tabIndex={-1}>Problem</h2>
             <div className="arena-statement">{statement.body}</div>
           </section>
 
@@ -804,7 +783,7 @@ export default function Arena({ activityId }: { activityId: string }) {
           )}
         </section>
 
-        <section className="arena-work" id="arena-editor" aria-label="Your code">
+        <section className="arena-work" id="arena-editor" aria-label="Your code" tabIndex={-1}>
           <div className="arena-editor-bar">
             <span className="role-pill" title="Your enrolled language">{languageName}</span>
             <span className={`arena-save ${syncState}`}>
@@ -884,6 +863,11 @@ export default function Arena({ activityId }: { activityId: string }) {
                 {busy === "run" ? "Running…" : "Run sample"}
               </button>
               <p id="arena-run-help"><strong>Practice.</strong> Checks the example cases. No attempt recorded.</p>
+              {evaluation && !busy && !runError && (
+                <a className="text-button arena-view-sample" href={ARENA_RESULTS_HREF} onClick={focusArenaSection}>
+                  {resultIsStale ? "View previous sample results" : "View sample results"}
+                </a>
+              )}
             </div>
             <div className="arena-action">
               <button
@@ -898,20 +882,35 @@ export default function Arena({ activityId }: { activityId: string }) {
                 {busy === "submit" ? "Submitting…" : "Submit for grading"}
               </button>
               <p id="arena-submit-help">
-                <strong>Official.</strong>{" "}
-                {quest.is_closed
-                  ? "Closed for new submissions."
-                  : `Grades all tests and records an attempt. ${quest.pass_mark_percent != null && quest.pass_mark_percent < 100
-                    ? `Score at least ${quest.pass_mark_percent}% to pass.`
-                    : "Pass every test to complete the quest."}`}
+                <strong>Official.</strong> {quest.is_closed ? "Closed for new submissions." : "Runs all tests and records an attempt."}
+                {!quest.is_closed && (
+                  <> <strong>Pass mark</strong> {quest.pass_mark_percent != null && quest.pass_mark_percent < 100
+                    ? `${quest.pass_mark_percent}%.`
+                    : "Pass every test."}</>
+                )}
               </p>
             </div>
             {runBlockedReason && !busy && <p className="arena-action-note">{runBlockedReason}</p>}
           </div>
 
-          <section className="arena-results" aria-labelledby="arena-results-title" aria-busy={busy !== ""}>
+          {(busy === "submit" || runError?.kind === "submission") && (
+            <div className={`notice arena-submit-status ${runError?.kind === "submission" ? "error" : ""}`}>
+              {runError?.kind === "submission" ? (
+                <>
+                  <strong>Couldn’t submit for grading</strong>
+                  <p>{runError.message}</p>
+                  <button type="button" className="button button-outline small" onClick={() => void runCode(false)}
+                    disabled={actionsBlocked || Boolean(quest.is_closed) || busy !== ""}>
+                    Try submitting again
+                  </button>
+                </>
+              ) : <p>Submitting for official grading. Your results page will open next.</p>}
+            </div>
+          )}
+
+          <section className="arena-results" aria-labelledby="arena-results-title" aria-busy={busy === "run"}>
             <div className="arena-results-head">
-              <h2 id="arena-results-title">Results</h2>
+              <h2 id="arena-results-title" tabIndex={-1}>Sample results</h2>
               {activeCase && !busy && (
                 <button type="button" className="text-button" onClick={() => void handleCopyOutput()}>
                   {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy output"}
@@ -921,12 +920,10 @@ export default function Arena({ activityId }: { activityId: string }) {
 
             {busy === "run" ? (
               <p className="arena-state running"><span className="arena-spinner" aria-hidden="true" />{sampleStatus}</p>
-            ) : busy === "submit" ? (
-              <p className="arena-state running"><span className="arena-spinner" aria-hidden="true" />Submitting for official grading. Your results page will open next.</p>
-            ) : runError ? (
+            ) : runError?.kind === "sample" ? (
               <div className="arena-verdict bad">
-                <p className="arena-verdict-title"><span aria-hidden="true">!</span>Your code couldn&apos;t be run</p>
-                <p className="arena-verdict-detail">{runError}</p>
+                <p className="arena-verdict-title"><span aria-hidden="true">!</span>Couldn’t run the sample</p>
+                <p className="arena-verdict-detail">{runError.message}</p>
                 <p className="arena-verdict-detail">Your code is still saved. Try the sample run again in a moment.</p>
                 <button type="button" className="button button-outline small" onClick={() => void runCode(true)} disabled={actionsBlocked}>
                   Run sample again
@@ -936,6 +933,9 @@ export default function Arena({ activityId }: { activityId: string }) {
               <p className="arena-state">Run a sample to test your code on the example cases. Your output and any error messages will appear here.</p>
             ) : (
               <>
+                {resultIsStale && (
+                  <p className="arena-stale"><strong>Code changed since this run.</strong> Run the sample again to check the new version.</p>
+                )}
                 <div className={`arena-verdict ${evaluation.is_successful ? "good" : "bad"}`}>
                   <p className="arena-verdict-title">
                     <span aria-hidden="true">{evaluation.is_successful ? "✓" : "✕"}</span>
@@ -946,14 +946,11 @@ export default function Arena({ activityId }: { activityId: string }) {
                     Practice run, no attempt recorded.
                   </p>
                   <p className="arena-verdict-detail">
-                    {evaluation.is_successful
+                    {resultIsStale ? "These results are from the previous version of your code." : evaluation.is_successful
                       ? "When you're ready, submit for grading. Official grading also runs hidden tests."
                       : nextStep(firstFailed)}
                   </p>
                 </div>
-                {resultIsStale && (
-                  <p className="arena-stale">You&apos;ve changed your code since this run. Run the sample again to check the new version.</p>
-                )}
 
                 {visibleResults.length > 1 && (
                   <div className="arena-case-picker" role="group" aria-label="Choose an example case">

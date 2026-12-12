@@ -7,6 +7,7 @@ import { apiRequest, getErrorMessage } from "@/lib/api";
 import { useShellProfile } from "@/components/app-shell";
 import { ActivityDateFilter } from "@/components/activity-date-filter";
 import { activityDateMatches } from "@/lib/activity-date";
+import { readLocalDraft, readQuizDraft } from "@/lib/practice-drafts";
 import { QuestCard, questHref, questNumber, type QuestWorkshopSource } from "@/components/quest-card";
 import { ActivityPerformancePreview } from "@/components/activity-performance-preview";
 import { workshopLanguages } from "@/components/workshops/workshop-ui";
@@ -81,6 +82,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
   const needsWorkshop = profile.role === "student" && !profile.workshop_languages.length;
   const isStudent = profile.role === "student";
   const [quests, setQuests] = useState<Quest[]>([]);
+  const [resumable, setResumable] = useState<Set<string>>(() => new Set());
   const [workshops, setWorkshops] = useState<Workshop[] | null>(null);
   const [workshopError, setWorkshopError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -117,7 +119,17 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     }
     try {
       const activities = await apiRequest<Quest[]>("/quests", { signal });
-      if (!signal.aborted) setQuests(activities);
+      if (!signal.aborted) {
+        setQuests(activities);
+        setResumable(new Set(activities.filter((activity) => {
+          if (!isStudent || activity.is_completed || activity.is_closed) return false;
+          if (activity.activity_type === "quiz") {
+            return Object.keys(readQuizDraft(activity.id, activity.quiz_questions ?? [])).length > 0;
+          }
+          const local = profile.id ? readLocalDraft(profile.id, activity.id) : null;
+          return local === null ? activity.has_code_draft : local !== activity.starter_code;
+        }).map((activity) => activity.id)));
+      }
     } catch (error) {
       if (signal.aborted) return;
       setIsError(true);
@@ -125,7 +137,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [isStudent]);
+  }, [isStudent, profile.id]);
 
   useEffect(() => {
     if (!needsWorkshop) {
@@ -149,7 +161,6 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
   }, [workshops]);
   const scopedQuests = useMemo(() => language ? quests.filter((quest) => quest.language === language) : quests,
     [language, quests]);
-  const nextQuest = scopedQuests.find((quest) => quest.next_up);
   // Interactive selection state (Von Restorff + Direct Manipulation)
   const [selectedQuestId, setSelectedQuestId] = useState<string | null>(null);
 
@@ -192,9 +203,16 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     });
   }, [scopedQuests, questFilter, search, selectedConcept, dateRange, workshopsByQuest]);
 
-  const visibleQuests = filteredQuests.filter((quest) => category === "code-challenge"
-    ? quest.activity_type === "challenge" : category === "lessons-review"
-      ? quest.activity_type === "quiz" : true);
+  const { visibleQuests, nextQuest } = useMemo(() => {
+    const matchingQuests = filteredQuests.filter((quest) => category === "code-challenge"
+      ? quest.activity_type === "challenge" : category === "lessons-review"
+        ? quest.activity_type === "quiz" : true);
+    const nextQuest = isStudent ? matchingQuests.find((quest) => quest.next_up && !quest.is_completed) : undefined;
+    return {
+      nextQuest,
+      visibleQuests: nextQuest ? [nextQuest, ...matchingQuests.filter((quest) => quest !== nextQuest)] : matchingQuests,
+    };
+  }, [category, filteredQuests, isStudent]);
   const hasFilters = Boolean(category || language || selectedConcept || search.trim() || questFilter !== "all" || dateRange.from || dateRange.to);
   if (selectedQuestId && !visibleQuests.some((quest) => quest.id === selectedQuestId)) setSelectedQuestId(null);
 
@@ -266,6 +284,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     setDateRange({ from: "", to: "" });
     const query = new URLSearchParams(searchParams);
     query.delete("category");
+    query.delete("language");
     clearConcept(query);
     router.push(query.size ? pathname + "?" + query : pathname, { scroll: false });
   }
@@ -365,6 +384,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
             sourceWorkshops={isStudent ? workshopsByQuest.get(quest.id) ?? [] : undefined}
             learner={isStudent}
             next={isStudent && quest.id === nextQuest?.id && !quest.is_completed}
+            resume={resumable.has(quest.id)}
             selected={quest.id === selectedQuestId}
             onSelect={() => setSelectedQuestId(quest.id)}
             onOpen={isStudent ? () => router.push(questHref(quest)) : undefined}

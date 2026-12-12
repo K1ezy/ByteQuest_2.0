@@ -31,10 +31,11 @@ function briefDescription(quest: Quest): string {
     : `Implement a solution for ${quest.topic_concept} and verify your code with automated test cases.`;
 }
 
-export function QuestCard({ quest, learner, next = false, selected = false, onSelect, onOpen, workshop = false, availability, preview, sourceWorkshops }: {
+export function QuestCard({ quest, learner, next = false, resume = false, selected = false, onSelect, onOpen, workshop = false, availability, preview, sourceWorkshops }: {
   quest: Quest;
   learner: boolean;
   next?: boolean;
+  resume?: boolean;
   selected?: boolean;
   onSelect?: () => void;
   onOpen?: () => void;
@@ -51,7 +52,7 @@ export function QuestCard({ quest, learner, next = false, selected = false, onSe
   const completedAt = quest.completed_at ? Date.parse(quest.completed_at) : NaN;
   const completedBeforeSharing = workshop ? completedAt < Date.parse(quest.added_at)
     : !!sourceWorkshops?.length && sourceWorkshops.every(({ sharedAt }) => completedAt < Date.parse(sharedAt));
-  const label = challenge
+  const label = resume ? (challenge ? "Resume coding" : "Resume quiz") : challenge
     ? quest.is_completed ? "Practice again" : next ? "Start next challenge →" : "Start challenge →"
     : quest.is_completed ? "Review quiz" : next ? "Start next quiz →" : "Start quiz →";
   return <article className={`quest-card ${selected ? "is-selected-card" : ""}`}
