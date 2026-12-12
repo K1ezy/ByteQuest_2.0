@@ -426,6 +426,19 @@ function ActivityEditor({ activityId }: { activityId: string }) {
                         ))}
                       </select>
                     </div>
+                    <div className="ws-field">
+                      <label htmlFor={`question-${index}-explanation`}>Review explanation (optional)</label>
+                      <textarea
+                        id={`question-${index}-explanation`}
+                        aria-describedby={`question-${index}-explanation-help`}
+                        rows={2}
+                        maxLength={2000}
+                        value={question.explanation ?? ""}
+                        onChange={(event) => update({ questions: form.questions.map((item, itemIndex) =>
+                          itemIndex === index ? { ...item, explanation: event.target.value } : item) })}
+                      />
+                      <p id={`question-${index}-explanation-help`}>Students see this explanation when they review a graded attempt.</p>
+                    </div>
                     {editable && form.questions.length > 1 ? (
                       <Button variant="quiet" onClick={() => update({ questions: form.questions.filter((_, itemIndex) => itemIndex !== index) })}>
                         Remove question

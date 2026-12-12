@@ -288,6 +288,8 @@ for (const kind of ["quiz", "challenge"] as const) {
         await field.getByLabel("Option A").fill("def");
         await field.getByLabel("Option B").fill("return");
       }
+      const explanation = "The def keyword introduces a function definition.";
+      await page.getByLabel("Review explanation (optional)").first().fill(explanation);
       await expect(page.getByRole("button", { name: "Review student preview", exact: true })).toBeEnabled();
       const revised = `Practice for beginners ${identifier}`;
       await page.getByLabel("Title", { exact: true }).fill(revised);
@@ -295,6 +297,7 @@ for (const kind of ["quiz", "challenge"] as const) {
       await expect(page.locator(`#activity-${manualId}.is-highlighted`)).toContainText(revised);
       await openHighlighted(page, manualId);
       await expect(page.getByLabel("Title", { exact: true })).toHaveValue(revised);
+      await expect(page.getByLabel("Review explanation (optional)").first()).toHaveValue(explanation);
     } else {
       await page.getByRole("button", { name: "Add case", exact: true }).click();
       await page.getByLabel("Input", { exact: true }).fill("4");

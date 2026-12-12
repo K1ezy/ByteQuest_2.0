@@ -23,6 +23,7 @@ class StoredQuizQuestion(BaseModel):
     prompt: str = Field(min_length=1, max_length=2_000)
     options: list[QuizOption] = Field(min_length=2, max_length=12)
     correct_answer: str = Field(min_length=1, max_length=32)
+    explanation: str | None = Field(default=None, max_length=2_000)
 
     @model_validator(mode="after")
     def validate_answers(self) -> "StoredQuizQuestion":
@@ -32,6 +33,34 @@ class StoredQuizQuestion(BaseModel):
         if self.correct_answer.casefold() not in keys:
             raise ValueError("The correct answer must match one of the option keys.")
         return self
+
+
+class QuizQuestionFeedback(BaseModel):
+    question_id: str
+    selected_option_key: str | None
+    is_correct: bool
+    explanation: str | None
+
+
+def review_submitted_choices(
+    questions: list[StoredQuizQuestion], answers: dict[str, str],
+) -> list[QuizQuestionFeedback]:
+    if set(answers) - {question.id for question in questions}:
+        raise ValueError("Answers contain an unknown question ID.")
+    feedback = []
+    for question in questions:
+        answer = answers.get(question.id)
+        options = {option.key.casefold(): option.key for option in question.options}
+        chosen = options.get(answer.casefold()) if answer is not None else None
+        if answer is not None and chosen is None:
+            raise ValueError("An answer contains an invalid option key.")
+        feedback.append(QuizQuestionFeedback(
+            question_id=question.id,
+            selected_option_key=chosen,
+            is_correct=chosen is not None and chosen.casefold() == question.correct_answer.casefold(),
+            explanation=question.explanation or None,
+        ))
+    return feedback
 
 
 def parse_quiz_questions(content: object) -> list[StoredQuizQuestion]:

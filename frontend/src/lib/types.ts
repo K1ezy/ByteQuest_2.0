@@ -54,6 +54,7 @@ export interface Quest {
   is_completed: boolean;
   /** The one recommended activity across every Workshop; the Dashboard recommends the same one. */
   next_up?: boolean;
+  has_code_draft?: boolean;
   completed_at?: string | null;
   is_closed?: boolean;
   pass_mark_percent?: number | null;
@@ -101,6 +102,7 @@ export interface Evaluation {
   total_test_cases: number;
   score_percentage: number;
   test_results?: EvaluationTestResult[];
+  hidden_summary?: { passed: number; total: number };
   [key: string]: unknown;
 }
 

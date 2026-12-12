@@ -17,7 +17,37 @@ vi.mock("@/lib/api", async (importOriginal) => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
   window.sessionStorage.clear();
+  window.localStorage.clear();
+});
+
+it("puts the stale-code notice above the sample verdict after an edit", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  vi.mocked(apiRequest).mockImplementation(async (path) => {
+    if (path === "/quests?details_for=challenge") return [{
+      id: "challenge", title: "Count readings", activity_type: "challenge", language: "python",
+      starter_code: "print(0)", problem_statement: "Count the positive readings.",
+    }];
+    if (path === "/pilot/drafts/challenge") return null;
+    if (path === "/pilot/activities/challenge/hints") return { remaining: 5, reviewed: [], ai_hints: [] };
+    if (path === "/submission-jobs") return {
+      id: "sample", status: "completed", result: { evaluation: { is_successful: true, test_results: [] } },
+    };
+    throw new Error(`Unexpected request ${path}`);
+  });
+
+  render(<Arena activityId="challenge" />);
+  const run = await screen.findByRole("button", { name: "Run sample" });
+  await waitFor(() => expect((run as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(run);
+  const verdict = await screen.findByText("Practice run, no attempt recorded.");
+  expect(screen.getByRole("link", { name: "View sample results" }).getAttribute("href")).toBe("#arena-results-title");
+  fireEvent.change(screen.getByRole("textbox", { name: /code editor/i }), { target: { value: "print(1)" } });
+  const stale = screen.getByText("Code changed since this run.");
+  expect(stale.compareDocumentPosition(verdict) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.queryByText(/When you're ready, submit for grading/)).toBeNull();
+  expect(screen.getByRole("link", { name: "View previous sample results" }).getAttribute("href")).toBe("#arena-results-title");
 });
 
 it("resumes the original sample run after a lost connection and a reload", async () => {
@@ -47,15 +77,50 @@ it("resumes the original sample run after a lost connection and a reload", async
   const run = await screen.findByRole("button", { name: "Run sample" });
   await waitFor(() => expect((run as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(run);
-  const results = within(screen.getByRole("region", { name: "Results" }));
+  const results = within(screen.getByRole("region", { name: "Sample results" }));
   await results.findByText("Sample run queued");
+  expect(screen.queryByRole("link", { name: "View sample results" })).toBeNull();
   await results.findByText("Connection interrupted. Checking this sample run again soon.", {}, { timeout: 4000 });
   arena.unmount();
 
   reconnected = true;
   render(<Arena activityId="challenge" />);
   await screen.findByText("Practice run, no attempt recorded.", {}, { timeout: 4000 });
+  expect(screen.getByRole("link", { name: "View sample results" })).toBeTruthy();
   expect(submitted).toBe(1);
+});
+
+it.each([
+  [true, "Run sample", "Run sample again"],
+  [false, "Submit for grading", "Try submitting again"],
+])("retries the same type of run after a lost response (sample %s)", async (sample, action, retry) => {
+  const requests: { sample: boolean; key: string | null }[] = [];
+  vi.mocked(apiRequest).mockImplementation(async (path, init) => {
+    if (path === "/quests?details_for=challenge") return [{
+      id: "challenge", title: "Count readings", activity_type: "challenge", language: "python",
+      starter_code: "print(0)", problem_statement: "Count the positive readings.", pass_mark_percent: 75,
+    }];
+    if (path === "/pilot/drafts/challenge") return null;
+    if (path === "/pilot/activities/challenge/hints") return { remaining: 5, reviewed: [], ai_hints: [] };
+    if (path === "/submission-jobs") {
+      requests.push({ sample: JSON.parse(String(init?.body)).dry_run_only, key: new Headers(init?.headers).get("Idempotency-Key") });
+      if (requests.length === 1) throw new ApiError("Connection dropped.", 0, "network_error");
+      return { id: "retried-job", status: "completed", result: { evaluation: { is_successful: true } } };
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+
+  render(<Arena activityId="challenge" />);
+  const button = await screen.findByRole("button", { name: action });
+  await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.getByText("Pass mark", { exact: true }).parentElement?.textContent).toContain("75%");
+  fireEvent.click(button);
+  const retryButton = await screen.findByRole("button", { name: retry });
+  expect(screen.queryByRole("link", { name: "View sample results" })).toBeNull();
+  fireEvent.click(retryButton);
+  expect(requests).toHaveLength(2);
+  expect(requests[0].key).toBeTruthy();
+  expect(requests).toEqual([{ sample, key: requests[0].key }, { sample, key: requests[0].key }]);
 });
 
 it("reuses a hint request after a dropped response and keeps the recovered hint if refresh fails", async () => {

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { expectContentToFit } from "./containment";
 
 const quizId = "9ba1b933-4fac-43a8-82c3-1bcf7673c950";
@@ -8,12 +8,23 @@ const prompt = "Which reserved word is used to define a function in Python accor
 const quest = {
   id: quizId, title: "Python Defining and Calling Functions Assessment",
   activity_type: "quiz", language: "python", topic_concept: "Defining and calling functions",
-  difficulty_level: 2, position: 9, xp_reward: 25, is_completed: false,
+  difficulty_level: 2, position: 9, xp_reward: 25, is_completed: false, next_up: true, added_at: "2026-11-25T10:00:00Z",
   quiz_questions: [
     { id: "prompt", prompt, options: [{ key: "a", text: `An answer containing the identifier ${identifier}` }, { key: "b", text: "def" }] },
     { id: "identifier", prompt: `What does the identifier ${identifier} represent in this example?`,
       options: [{ key: "a", text: "A function" }, { key: "b", text: "A module" }] },
   ],
+};
+const challenge = {
+  id: "6b2a93e4-8df4-48ab-a2d8-859e53c30a55", title: "Double an input value", activity_type: "challenge",
+  language: "python", topic_concept: "Functions", difficulty_level: 1, position: 10,
+  xp_reward: 25, is_completed: false, pass_mark_percent: 75, added_at: "2026-11-26T10:00:00Z",
+  problem_statement: `Write a program that doubles the input value. Use the example to check the result when the input is a whole number. ${identifier}`,
+  starter_code: "print(8)", sample_cases: [{ stdin: "4", expected_stdout: "8" }],
+};
+const workshop = {
+  id: "a12d2678-3065-4d67-9429-3a457cf149d3", name: "Python Workshop", language: "python",
+  archived: false, activities: [challenge, quest].map((activity) => ({ activity_id: activity.id, added_at: activity.added_at })),
 };
 
 test.beforeEach(async ({ page }, info) => {
@@ -31,10 +42,18 @@ test.beforeEach(async ({ page }, info) => {
     if (path.endsWith("/profile/me")) {
       return route.fulfill({ json: {
         id: studentId, role: "student", username: "layout-test", pseudonym_id: "layout-student",
-        workshop_languages: ["python"], xp_points: 0, current_level: 1,
+        workshop_languages: ["python", "java"], xp_points: 0, current_level: 1,
       } });
     }
-    if (path.endsWith("/quests")) return route.fulfill({ json: [quest] });
+    if (path.endsWith("/quests")) {
+      const detail = new URL(route.request().url()).searchParams.get("details_for");
+      return route.fulfill({ json: detail ? [quest, challenge] : [challenge, quest] });
+    }
+    if (path.endsWith("/workshops")) return route.fulfill({ json: [workshop] });
+    if (path.endsWith(`/pilot/drafts/${challenge.id}`)) return route.fulfill({ json: null });
+    if (path.endsWith(`/pilot/activities/${challenge.id}/hints`)) {
+      return route.fulfill({ json: { remaining: 3, reviewed: [], ai_hints: [] } });
+    }
     return route.abort();
   });
   await page.goto(`/quiz/${quizId}`);
@@ -47,6 +66,7 @@ test("prompts, options and navigation stay inside the question card", async ({ p
   await expectContentToFit(page, card, targets);
   await page.getByRole("button", { name: "Next question" }).click();
   await expect(card.locator("#question-prompt")).toContainText(identifier);
+  await expect(card.locator("#question-prompt")).toBeFocused();
   await expectContentToFit(page, card, targets);
 });
 
@@ -54,11 +74,298 @@ test("long prompts, selected answers and submit controls stay inside review", as
   await page.getByRole("radio", { name: /An answer containing/ }).check();
   await page.getByRole("button", { name: /Review all/ }).click();
   const card = page.getByRole("region", { name: "Review before submitting" });
+  await expect(card.getByRole("heading", { name: "Review before submitting" })).toBeFocused();
   await expect(card.locator(".answer-preview").first()).toContainText(identifier);
   await expectContentToFit(page, card, [
     ".quiz-step-header", ".notice", ".quiz-review-item", ".prompt-preview", ".answer-preview", "button",
   ]);
   await expect(card.getByRole("button", { name: "Submit quiz for grading" })).toBeDisabled();
-  await card.getByRole("button", { name: "Jump to question 2" }).click();
+  const recover = card.getByRole("button", { name: "Answer next unanswered question" });
+  await recover.press("Enter");
   await expect(page.getByRole("radiogroup")).toContainText("A function");
+  await expect(page.locator("#question-prompt")).toBeFocused();
+});
+
+async function submitPassingQuiz(page: Page, attemptId: string, xp: number, levelUp = false) {
+  await page.route("**/quests/submit-quiz", (route) => route.fulfill({ json: {
+    attempt_id: attemptId, score_percentage: 100, is_successful: true, xp_awarded: xp,
+    correct_answers: 2, total_questions: 2, level_up: levelUp, new_level: levelUp ? 2 : 1,
+  } }), { times: 1 });
+  await page.getByRole("radio", { name: /def/ }).check();
+  await page.getByRole("button", { name: "Next question" }).click();
+  await page.getByRole("radio", { name: /A function/ }).check();
+  await page.getByRole("button", { name: "Review answers" }).click();
+  await page.getByRole("button", { name: "Submit quiz for grading" }).click();
+  await expect(page.getByRole("heading", { name: "Quiz passed · 2 of 2 correct" })).toBeFocused();
+}
+
+test.describe("animated quiz success", () => {
+  test.use({ contextOptions: { reducedMotion: "no-preference" } });
+
+  for (const result of [
+    { name: "full", xp: 25, levelUp: false, screenshotAt: 350 },
+    { name: "small", xp: 0, levelUp: false, screenshotAt: null },
+    { name: "sparkle", xp: 25, levelUp: true, screenshotAt: 360 },
+  ]) {
+    test(`${result.name} celebration stays inside the viewport and leaves controls usable`, async ({ page }, info) => {
+      await submitPassingQuiz(page, result.name, result.xp, result.levelUp);
+      const canvas = page.locator(".celebration-canvas");
+      await expect(canvas).toBeVisible();
+      await expect(canvas).toHaveAttribute("aria-hidden", "true");
+      await expect(canvas).toHaveCSS("pointer-events", "none");
+      const retry = page.getByRole("button", { name: "Retry quiz" });
+      const card = page.locator(".quiz-step-card");
+      await expectContentToFit(page, card, ["#quiz-result-heading", ".form-actions", ".form-actions > *"]);
+      // Wait for actual pixels, then verify that the heading remains clear.
+      await expect.poll(async () => canvas.evaluate((element: HTMLCanvasElement) => {
+        const context = element.getContext("2d")!;
+        const heading = document.querySelector("#quiz-result-heading")!.getBoundingClientRect();
+        const scale = element.width / window.innerWidth;
+        const hasInk = (pixels: Uint8ClampedArray) => pixels.some((value, index) => index % 4 === 3 && value > 0);
+        return {
+          visible: hasInk(context.getImageData(0, 0, element.width, element.height).data),
+          overHeading: hasInk(context.getImageData(
+            Math.round(heading.x * scale), Math.round(heading.y * scale),
+            Math.max(1, Math.floor(heading.width * scale)), Math.max(1, Math.floor(heading.height * scale)),
+          ).data),
+        };
+      }), { intervals: [16, 32, 50], timeout: 550 }).toEqual({ visible: true, overHeading: false });
+      if (info.project.name === "desktop" && result.screenshotAt !== null) {
+        await page.waitForFunction((delay) => {
+          const entry = document.querySelector<HTMLCanvasElement>(".celebration-canvas");
+          if (!entry) return false;
+          if (!entry.dataset.testStarted) entry.dataset.testStarted = String(performance.now());
+          return performance.now() - Number(entry.dataset.testStarted) >= delay;
+        }, result.screenshotAt);
+        await page.screenshot({ path: info.outputPath(`${result.name}.png`) });
+      }
+      if (result.name === "small") {
+        await retry.click();
+        await expect(page.getByRole("radiogroup")).toBeVisible();
+      }
+      await expect(canvas).toHaveCount(0, { timeout: 3500 });
+      if (result.name !== "small") await expect(retry).toBeEnabled();
+    });
+  }
+
+  test("an already graded challenge celebrates on arrival and stays quiet after reload", async ({ page }) => {
+    const jobId = "38fd1577-ce9e-4671-9172-dbf248ca969b";
+    await page.route(`**/submission-jobs/${jobId}`, (route) => route.fulfill({ json: {
+      id: jobId, activity_id: quizId, status: "completed", dry_run_only: false,
+      error: null, created_at: new Date().toISOString(),
+      result: {
+        attempt_number: 1, xp_awarded: 25,
+        evaluation: { is_successful: true, passed_test_cases: 3, total_test_cases: 3 },
+      },
+    } }));
+    await page.goto(`/submissions/${jobId}`);
+    const canvas = page.locator(".celebration-canvas");
+    await expect(canvas).toBeVisible();
+    const card = page.getByRole("region", { name: "Submission result" });
+    await expectContentToFit(page, card, ["h1", ".pilot-actions > *", ".submission-reference code"]);
+    await expect(canvas).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Challenge passed · 3 of 3 tests passed" })).toBeVisible();
+    await expect(canvas).toHaveCount(0);
+  });
+});
+
+test("reduced motion uses a static solved badge that fits inside the result card", async ({ page }, info) => {
+  await submitPassingQuiz(page, "reduced-motion", 25, true);
+  const badge = page.getByText("✓ Solved!");
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveAttribute("aria-hidden", "true");
+  await expect(badge).toHaveCSS("animation-name", "none");
+  await expect(page.locator(".celebration-canvas")).toHaveCount(0);
+  await expectContentToFit(page, page.locator(".quiz-step-card"), [
+    ".quiz-step-header", ".solve-celebration-static", ".form-actions > *",
+  ]);
+  if (info.project.name === "desktop") {
+    await page.screenshot({ path: info.outputPath("reduced-motion.png") });
+  }
+});
+
+test("students can reset Quest Map filters, pass a quiz and keep practising", async ({ page }) => {
+  await page.goto("/quests?language=python&category=lessons-review");
+  await page.getByRole("searchbox").fill("functions");
+  const status = page.getByRole("combobox", { name: "Completion status" });
+  await status.selectOption("next");
+  await page.getByText("Date added", { exact: true }).click();
+  await page.getByLabel("From", { exact: true }).fill("2026-11-20");
+  await page.getByRole("button", { name: "Apply dates" }).click();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(page).toHaveURL(/\/quests$/);
+  await expect(page.getByRole("searchbox")).toHaveValue("");
+  await expect(status).toHaveValue("all");
+  await expect(page.getByRole("button", { name: "All languages" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: "All quests" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("From", { exact: true })).toHaveValue("");
+  await expect(page.locator(".quest-grid-expanded article").first()).toHaveAttribute("id", `quest-${quizId}`);
+  await expect(page.getByRole("heading", { name: challenge.title })).toBeVisible();
+  await page.getByRole("link", { name: /Start next quiz/ }).press("Enter");
+
+  await submitPassingQuiz(page, "first-practice-pass", 25);
+  const result = page.getByRole("region", { name: /Quiz passed/ });
+  const next = result.getByRole("link", { name: `Next activity: ${challenge.title}` });
+  await page.keyboard.press("Tab");
+  await expect(next).toBeFocused();
+  await expect(next).toHaveClass(/button-primary/);
+  await expect(result.getByText("+25 XP earned.")).toBeVisible();
+  await result.getByRole("button", { name: "Retry quiz" }).press("Enter");
+  await expect(page.locator("#question-prompt")).toBeFocused();
+  await submitPassingQuiz(page, "repeat-practice-pass", 0);
+  await expect(result.getByText(/already earned the completion XP/)).toBeVisible();
+  await next.press("Enter");
+  await expect(page.getByRole("heading", { name: challenge.title })).toBeVisible();
+});
+
+test("a student resumes an unfinished quiz and reviews the graded answers", async ({ page }) => {
+  const explanation = `A function definition gives the function a name and describes the steps it runs. ${identifier}`;
+  await page.route("**/quests/submit-quiz", (route) => route.fulfill({ json: {
+    attempt_id: "review-attempt", score_percentage: 50, is_successful: false, xp_awarded: 0, correct_answers: 1, total_questions: 2,
+    question_feedback: [
+      { question_id: "prompt", selected_option_key: "a", is_correct: false, explanation },
+      { question_id: "identifier", selected_option_key: "a", is_correct: true, explanation: null },
+    ],
+  } }));
+  await page.goto("/quests");
+  await page.getByRole("link", { name: /Start next quiz/ }).click();
+  await page.getByRole("radio", { name: /An answer containing/ }).check();
+  await page.getByRole("link", { name: "Back to Quest Map", exact: true }).click();
+  await page.getByRole("link", { name: "Resume quiz" }).press("Enter");
+  await expect(page.locator("#question-prompt")).toContainText("represent in this example");
+  await page.getByRole("radio", { name: /A function/ }).check();
+  await page.getByRole("button", { name: "Review answers" }).press("Enter");
+  await page.getByRole("button", { name: "Submit quiz for grading" }).press("Enter");
+  await expect(page.getByText(explanation)).toHaveCount(0);
+  await page.getByRole("button", { name: "Review this attempt" }).press("Enter");
+  const review = page.getByRole("region", { name: "Attempt review" });
+  await expect(review.getByRole("heading", { name: "Attempt review" })).toBeFocused();
+  await expect(review.getByText(explanation)).toBeVisible();
+  await expect(review.getByText("Incorrect", { exact: true })).toBeVisible();
+  await expectContentToFit(page, review, [".quiz-attempt-questions", ".quiz-attempt-question", ".quiz-attempt-explanation", ".form-actions > *"]);
+  await review.getByRole("button", { name: "Back to results" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Quiz not passed · 1 of 2 correct" })).toBeFocused();
+  await page.getByRole("button", { name: "Retry quiz" }).press("Enter");
+  await expect(page.getByRole("radio", { name: /An answer containing/ })).not.toBeChecked();
+});
+
+test("students can recover both types of Arena requests and return to the editor after a failed attempt", async ({ page }) => {
+  const jobId = "bfbc662b-3ca4-4cdc-bfe9-fe2108d008ea";
+  const evaluation = {
+    is_successful: false, score_percentage: 50, passed_test_cases: 2, total_test_cases: 4,
+    test_results: [{
+      is_hidden: false, passed: false, error_category: "runtime_error",
+      stderr: `ValueError: The submitted program did not convert the input to a number before multiplying. ${identifier}`,
+    }],
+  };
+  let sampleRequests = 0;
+  let officialRequests = 0;
+  await page.route("**/submission-jobs", (route) => {
+    const { dry_run_only: sample } = route.request().postDataJSON();
+    if ((sample ? ++sampleRequests : ++officialRequests) === 1) {
+      return route.fulfill({ status: 503, json: { detail: "The grading service is temporarily unavailable." } });
+    }
+    return route.fulfill({ json: sample
+      ? { id: "sample-job", status: "completed", result: { evaluation: { is_successful: true, test_results: [] } } }
+      : { id: jobId, status: "queued" } });
+  });
+  await page.route(`**/submission-jobs/${jobId}`, (route) => route.fulfill({ json: {
+    id: jobId, activity_id: challenge.id, dry_run_only: false, status: "completed",
+    created_at: new Date().toISOString(), result: { attempt_number: 1, xp_awarded: 0, evaluation },
+  } }));
+
+  await page.goto("/quests");
+  await page.getByRole("link", { name: /Start challenge/ }).press("Enter");
+  const actions = page.locator(".arena-actions");
+  await expect(actions).toContainText("Pass mark 75%");
+  await expectContentToFit(page, actions, [".arena-action", "button", ".arena-action p"]);
+  // The brief is intentionally scrollable on desktop. Check the problem
+  // section's containment inside that scroll area.
+  await expectContentToFit(page, page.getByRole("region", { name: "Problem", exact: true }), [".arena-statement"]);
+  const run = actions.getByRole("button", { name: "Run sample" });
+  await expect(run).toBeEnabled();
+  await run.press("Enter");
+  const samples = page.getByRole("region", { name: "Sample results" });
+  await samples.getByRole("button", { name: "Run sample again" }).press("Enter");
+  await expect(samples.getByText("Practice run, no attempt recorded.")).toBeVisible();
+  await actions.getByRole("button", { name: "Submit for grading" }).press("Enter");
+  const retry = page.getByRole("button", { name: "Try submitting again" });
+  await expect(retry).toBeVisible();
+  await expectContentToFit(page, page.locator(".arena-submit-status"), ["p", "button"]);
+  await retry.press("Enter");
+  await expect(page.getByRole("heading", { name: "Challenge not passed · 2 of 4 tests passed" })).toBeVisible();
+  const result = page.getByRole("region", { name: "Submission result" });
+  await expectContentToFit(page, result, ["h1", ".pilot-actions > *", ".submission-reference code"]);
+  await expect(result.getByRole("button", { name: "Compare with previous attempt" })).toBeVisible();
+  const disclosure = result.getByText("View example case details");
+  const error = result.getByLabel("Example error message");
+  await expect(error).toBeHidden();
+  await disclosure.press("Enter");
+  await expect(error).toBeVisible();
+  await expect(error).toContainText(identifier);
+  await expectContentToFit(page, result, [".submission-feedback", ".submission-feedback pre", ".practice-result-actions > *"]);
+  const editor = result.getByRole("link", { name: "Return to editor" });
+  await expect(editor).toHaveClass(/button-primary/);
+  await editor.press("Enter");
+  await expect(page.getByRole("heading", { name: challenge.title })).toBeVisible();
+  expect([sampleRequests, officialRequests]).toEqual([2, 2]);
+});
+
+test.describe("stacked Arena navigation", () => {
+  test.use({ hasTouch: true });
+
+  test("tracks the visible section and returns from sample results to the edited draft", async ({ page }) => {
+    const viewport = page.viewportSize()!;
+    await page.setViewportSize({ ...viewport, width: Math.min(viewport.width, 700) });
+    await page.route("**/submission-jobs", (route) => route.fulfill({ json: {
+      id: "sample-job", status: "completed", result: { evaluation: { is_successful: true, test_results: [] } },
+    } }));
+    await page.goto(`/arena/${challenge.id}#arena-results-title`);
+    const nav = page.getByRole("navigation", { name: "Jump to section" });
+    const resultsLink = nav.getByRole("link", { name: "Sample results", exact: true });
+    const editorLink = nav.getByRole("link", { name: "Editor" });
+    const editorSection = page.getByRole("region", { name: "Your code" });
+    const editor = editorSection.getByRole("textbox", { name: /code editor/i });
+    const resultsHeading = page.getByRole("heading", { name: "Sample results" });
+    await expect(resultsLink).toHaveAttribute("aria-current", "location");
+    await expect(resultsHeading).toBeInViewport();
+    await expectContentToFit(page, nav, ["a"]);
+
+    await editorLink.press("Enter");
+    await expect(editorSection).toBeFocused();
+    await expect(editorLink).toHaveAttribute("aria-current", "location");
+    const draft = "value = int(input())\nprint(value * 2)";
+    await expect(editor).toBeEditable();
+    await editor.fill(draft);
+    await editor.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(2, 6));
+    const run = editorSection.getByRole("button", { name: "Run sample" });
+    await run.press("Enter");
+    const shortcut = editorSection.getByRole("link", { name: "View sample results" });
+    await expect(shortcut).toBeVisible();
+    await expect(run).toBeFocused();
+    await shortcut.press("Enter");
+    await expect(page).toHaveURL(/#arena-results-title$/);
+    await expect(resultsHeading).toBeFocused();
+    await expect(resultsLink).toHaveAttribute("aria-current", "location");
+    await expect.poll(async () => (await resultsHeading.boundingBox())!.y).toBeGreaterThanOrEqual(
+      (await nav.boundingBox())!.height - 1,
+    );
+
+    await page.goBack();
+    await expect(page).toHaveURL(/#arena-editor$/);
+    await expect(editorLink).toHaveAttribute("aria-current", "location");
+    await page.goForward();
+    await expect(resultsLink).toHaveAttribute("aria-current", "location");
+    await editorLink.press("Enter");
+    await expect(editorSection).toBeFocused();
+    await expect(editor).toHaveValue(draft);
+    expect(await editor.evaluate((element: HTMLTextAreaElement) => [element.selectionStart, element.selectionEnd])).toEqual([2, 6]);
+    await editor.fill(`${draft}\n`);
+    await expect(editorSection.getByRole("link", { name: "View previous sample results" })).toBeVisible();
+
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    await expect(nav.getByRole("link", { name: "Problem" })).toHaveAttribute("aria-current", "location");
+    await expect(nav.locator('[aria-current="location"]')).toHaveCount(1);
+  });
 });

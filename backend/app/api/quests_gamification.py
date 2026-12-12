@@ -15,6 +15,7 @@ from app.core.quotas import reserve
 from app.core.security import get_current_user
 from app.models.entities import (
     ActivityAttempt,
+    ActivityDraft,
     ActivityKind,
     Badge,
     LearningActivity,
@@ -39,9 +40,11 @@ from app.services.gamification.progress_recap import RECAP_PERIODS, ProgressReca
 from app.services.workspace_common import as_aware
 from app.services.gamification.quiz_content import (
     PublicQuizQuestion,
+    QuizQuestionFeedback,
     StoredQuizQuestion,
     parse_quiz_questions,
     public_question,
+    review_submitted_choices,
 )
 from app.services.gamification.sequencer import (
     QUIZ_MASTERY_SCORE,
@@ -100,6 +103,7 @@ class QuestCard(BaseModel):
     is_completed: bool
     # The one recommended "Next up" activity; the Dashboard recommends the same one.
     next_up: bool = False
+    has_code_draft: bool = False
     completed_at: datetime | None = None
     # Best solve-quality stars (1-3) on a solved code challenge; None otherwise.
     stars: Optional[int] = None
@@ -123,6 +127,7 @@ class QuizSubmissionResponse(BaseModel):
     score_percentage: float
     correct_answers: int
     total_questions: int
+    question_feedback: list[QuizQuestionFeedback]
     is_successful: bool
     xp_awarded: int
     new_total_xp: int
@@ -318,6 +323,17 @@ def list_published_quests(
             samples.setdefault(case.activity_id, []).append(
                 SampleCase(stdin=case.stdin, expected_stdout=case.expected_stdout)
             )
+    saved_drafts = set()
+    if current_user.role == UserRole.student and details_for is None and detail_challenge_ids:
+        saved_drafts = {
+            activity_id for (activity_id,) in db.query(ActivityDraft.activity_id)
+            .join(LearningActivity, LearningActivity.id == ActivityDraft.activity_id)
+            .filter(
+                ActivityDraft.student_id == current_user.id,
+                ActivityDraft.activity_id.in_(detail_challenge_ids),
+                or_(LearningActivity.starter_code.is_(None), ActivityDraft.source_code != LearningActivity.starter_code),
+            )
+        }
 
     quests: list[QuestCard] = []
     for activity in activities:
@@ -357,6 +373,7 @@ def list_published_quests(
                 starter_code=activity.starter_code if include_detail else None,
                 is_completed=activity.id in completions,
                 next_up=activity.id == next_up_id,
+                has_code_draft=activity.id in saved_drafts,
                 completed_at=as_aware(completions.get(activity.id)),
                 stars=challenge_stars.get(activity.id),
                 is_closed=activity_is_closed(activity, now),
@@ -406,35 +423,16 @@ def submit_conceptual_quiz(
             detail="Quiz content is unavailable. Please contact an instructor.",
         ) from exc
 
-    question_ids = {question.id for question in questions}
-    unknown_answers = set(payload.answers) - question_ids
-    if unknown_answers:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Answers contain an unknown question ID.",
-        )
-
-    valid_options = {
-        question.id: {option.key.casefold() for option in question.options}
-        for question in questions
-    }
-    for question_id, answer in payload.answers.items():
-        if answer.casefold() not in valid_options[question_id]:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="An answer contains an invalid option key.",
-            )
+    try:
+        question_feedback = review_submitted_choices(questions, payload.answers)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # The authenticated request already holds a connection. Reserve quota and
     # persist the grade together so simultaneous submissions need only one.
     reserve("quiz_submit", current_user.id, session=db)
 
-    correct_count = sum(
-        1
-        for question in questions
-        if payload.answers.get(question.id, "").casefold()
-        == question.correct_answer.casefold()
-    )
+    correct_count = sum(feedback.is_correct for feedback in question_feedback)
     total_questions = len(questions)
     score_pct = round(correct_count / total_questions * 100.0, 2)
     is_successful = score_pct >= QUIZ_MASTERY_SCORE
@@ -500,6 +498,7 @@ def submit_conceptual_quiz(
         score_percentage=score_pct,
         correct_answers=correct_count,
         total_questions=total_questions,
+        question_feedback=question_feedback,
         is_successful=is_successful,
         xp_awarded=xp_earned,
         new_total_xp=student.xp_points,

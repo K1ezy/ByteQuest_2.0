@@ -8,7 +8,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: mocks.push, replace: mocks.push }),
   useSearchParams: () => mocks.params,
 }));
-vi.mock("@/components/app-shell", () => ({ useShellProfile: () => ({ role: "student", workshop_languages: mocks.languages }) }));
+vi.mock("@/components/app-shell", () => ({ useShellProfile: () => ({ id: "test-student", role: "student", workshop_languages: mocks.languages }) }));
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/api")>(), apiRequest: mocks.api,
 }));
@@ -37,7 +37,27 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
+  localStorage.clear();
   window.history.replaceState(null, "", "/");
+});
+
+it("offers resume actions for visible saved work while keeping Next up", async () => {
+  const quiz = { ...quest, id: "quiz", activity_type: "quiz" as const, title: "Practice loops", is_completed: false,
+    next_up: true, quiz_questions: [{ id: "q1", prompt: "Which loop?", options: [{ key: "A", text: "for" }] }] };
+  const synced = { ...quest, id: "synced", title: "Saved online", is_completed: false, has_code_draft: true };
+  const local = { ...quest, id: "local", title: "Saved locally", is_completed: false };
+  const unrelated = { ...quest, id: "other", title: "Other account draft", is_completed: false };
+  sessionStorage.setItem("bytequest:quiz-answers:quiz", JSON.stringify({ q1: "A" }));
+  localStorage.setItem("bytequest:draft:test-student:local", JSON.stringify({ source_code: "print(1)" }));
+  localStorage.setItem("bytequest:draft:someone-else:other", JSON.stringify({ source_code: "print(2)" }));
+  mockQuests([synced, quiz, local, unrelated]);
+  render(<QuestsPage />);
+  const quizCard = (await screen.findByRole("heading", { name: quiz.title })).closest("article")!;
+  expect(within(quizCard).getByRole("link", { name: "Resume quiz" }).getAttribute("href")).toBe("/quiz/quiz");
+  expect(within(quizCard).getByLabelText("Next recommended quest")).toBeTruthy();
+  expect(screen.getAllByRole("link", { name: "Resume coding" }).map((link) => link.getAttribute("href")))
+    .toEqual(["/arena/synced", "/arena/local"]);
 });
 
 it("lists every Workshop's activities together, in any language, with no track-practice toggle", async () => {
@@ -91,7 +111,22 @@ it("marks the server's one Next up activity, not simply the first unfinished car
   const dueCard = (await screen.findByRole("heading", { name: "Due soon" })).closest("article")!;
   expect(within(dueCard).getByLabelText("Next recommended quest")).toBeTruthy();
   const firstCard = screen.getByRole("heading", { name: quest.title! }).closest("article")!;
+  expect(dueCard.compareDocumentPosition(firstCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(within(firstCard).queryByLabelText("Next recommended quest")).toBeNull();
+});
+
+it("clears the selected language and activity type along with local filters", async () => {
+  mocks.languages = ["java", "python"];
+  mocks.params = new URLSearchParams("language=python&category=code-challenge&concept=Loops");
+  mockQuests([quest]);
+  render(<QuestsPage />);
+  await screen.findByRole("heading", { name: quest.title! });
+  fireEvent.change(screen.getByRole("combobox", { name: "Completion status" }), { target: { value: "next" } });
+  await screen.findByRole("heading", { name: "No quests match that view" });
+  fireEvent.click(screen.getByRole("button", { name: "Show all quests" }));
+  expect(mocks.push).toHaveBeenCalledWith("/quests", { scroll: false });
+  expect((screen.getByRole("combobox", { name: "Completion status" }) as HTMLSelectElement).value).toBe("all");
+  expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("");
 });
 
 it("shows no language filter to a student whose Workshops all use one language", async () => {
