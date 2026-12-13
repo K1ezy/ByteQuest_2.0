@@ -111,6 +111,7 @@ psql_value "select 'auth.users ' || (select count(*) from auth.users)
   union all select 'public.courses ' || (select count(*) from public.courses)
   union all select 'public.learning_activities ' || (select count(*) from public.learning_activities)
   union all select 'public.activity_attempts ' || (select count(*) from public.activity_attempts)
+  union all select 'public.quiz_submission_receipts ' || (select count(*) from public.quiz_submission_receipts)
   union all select 'public.research_consents ' || (select count(*) from public.research_consents)
   union all select 'bytequest_private.research_codes ' || (select count(*) from bytequest_private.research_codes)
   union all select 'storage.objects:$BUCKET ' || (select count(*) from storage.objects where bucket_id = '$BUCKET')" \

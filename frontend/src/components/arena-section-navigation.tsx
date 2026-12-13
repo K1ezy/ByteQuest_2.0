@@ -43,6 +43,13 @@ export function ArenaSectionNavigation() {
       const bar = nav.getBoundingClientRect();
       page.style.setProperty("--arena-jump-height", `${bar.height}px`);
       const y = window.scrollY;
+      if (y <= 0) {
+        // A previous fragment or focus event can arrive while scrolling back to the top.
+        requestedSection = undefined;
+        anchoredPosition = undefined;
+        setActive(sections[0].id);
+        return;
+      }
       if (requestedSection) {
         // A short final section can share the same reachable scroll position
         // as the editor. Honor an explicit jump until the page scrolls again.

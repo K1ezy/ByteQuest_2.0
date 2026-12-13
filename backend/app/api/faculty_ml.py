@@ -29,7 +29,7 @@ from app.models.entities import (
     Profile,
     ReviewState,
 )
-from app.services.attempt_visibility import learner_visible_attempt_clause
+from app.services.attempt_visibility import learner_visible_attempt_clause, ranked_practice_attempts
 from app.services.course_access import (
     require_course_instructor,
     resolve_workspace_course,
@@ -172,13 +172,13 @@ def _snapshot(
         and activity.archived_at is None
     ]
 
+    ranked = ranked_practice_attempts(
+        ActivityAttempt.student_id.in_(student_ids),
+        ActivityAttempt.activity_id.in_(activity_by_id),
+    )
     attempts = (
-        db.query(ActivityAttempt)
-        .filter(
-            ActivityAttempt.student_id.in_(student_ids),
-            ActivityAttempt.activity_id.in_(list(activity_by_id)),
-            ActivityAttempt.exam_attempt_id.is_(None),
-        )
+        db.query(ActivityAttempt, ranked.c.practice_number)
+        .join(ranked, ranked.c.attempt_id == ActivityAttempt.id)
         .order_by(ActivityAttempt.created_at, ActivityAttempt.id)
         .all()
         if student_ids and course_activities
@@ -187,7 +187,7 @@ def _snapshot(
     by_student: dict[uuid.UUID, list[dict]] = defaultdict(list)
     # Distinct graded tasks per learner and language: the live forecast gate.
     course_history: dict[tuple, set[uuid.UUID]] = defaultdict(set)
-    for attempt in attempts:
+    for attempt, practice_number in attempts:
         activity = activity_by_id[attempt.activity_id]
         by_student[attempt.student_id].append(
             {
@@ -196,7 +196,7 @@ def _snapshot(
                 "score_percentage": round(float(attempt.score_percentage), 1),
                 "at": iso(attempt.created_at),
                 "activity_id": str(activity.id),
-                "first_try": attempt.attempt_number == 1,
+                "first_try": practice_number == 1,
             }
         )
         course_history[(attempt.student_id, activity.language)].add(activity.id)

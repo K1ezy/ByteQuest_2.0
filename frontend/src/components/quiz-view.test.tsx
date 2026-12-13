@@ -3,10 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import QuizView from "./quiz-view";
 import { AccessibilityProvider } from "./accessibility-provider";
 
-const { api } = vi.hoisted(() => ({ api: vi.fn() }));
+const { api, account } = vi.hoisted(() => ({ api: vi.fn(), account: { id: "student-one" } }));
 vi.mock("@/lib/api", () => ({ apiRequest: api, getErrorMessage: String }));
 vi.mock("@/components/app-shell", () => ({
-  useShellProfile: () => ({ role: "student", workshop_languages: ["python"] }),
+  useShellProfile: () => ({ id: account.id, role: "student", workshop_languages: ["python"] }),
 }));
 
 window.localStorage.setItem("bytequest:a11y-motion", "true");
@@ -15,6 +15,24 @@ afterEach(() => {
   cleanup();
   window.sessionStorage.clear();
   api.mockReset();
+  account.id = "student-one";
+});
+
+it("does not restore another account's answers when the active profile changes", async () => {
+  api.mockResolvedValue([{
+    id: "quiz", title: "Python basics", language: "python", activity_type: "quiz",
+    quiz_questions: [{ id: "q1", prompt: "What is 2 + 2?", options: [{ key: "A", text: "4" }] }],
+  }]);
+  const quiz = <AccessibilityProvider><QuizView activityId="quiz" /></AccessibilityProvider>;
+  const { rerender } = render(quiz);
+  fireEvent.click(await screen.findByRole("radio", { name: /A.*4/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Review answers" }));
+  account.id = "student-two";
+  rerender(<AccessibilityProvider><QuizView activityId="quiz" /></AccessibilityProvider>);
+  expect((await screen.findByRole<HTMLInputElement>("radio", { name: /A.*4/ })).checked).toBe(false);
+  account.id = "student-one";
+  rerender(<AccessibilityProvider><QuizView activityId="quiz" /></AccessibilityProvider>);
+  expect(await screen.findByRole("heading", { name: "Review before submitting" })).toBeTruthy();
 });
 
 it.each([false, true])("a failed quiz keeps the previous completion state (%s)", async (completed) => {

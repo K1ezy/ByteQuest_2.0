@@ -221,13 +221,19 @@ test("students can reset Quest Map filters, pass a quiz and keep practising", as
 
 test("a student resumes an unfinished quiz and reviews the graded answers", async ({ page }) => {
   const explanation = `A function definition gives the function a name and describes the steps it runs. ${identifier}`;
-  await page.route("**/quests/submit-quiz", (route) => route.fulfill({ json: {
-    attempt_id: "review-attempt", score_percentage: 50, is_successful: false, xp_awarded: 0, correct_answers: 1, total_questions: 2,
-    question_feedback: [
-      { question_id: "prompt", selected_option_key: "a", is_correct: false, explanation },
-      { question_id: "identifier", selected_option_key: "a", is_correct: true, explanation: null },
-    ],
-  } }));
+  const keys: string[] = [];
+  await page.route("**/quests/submit-quiz", (route) => {
+    keys.push(route.request().headers()["idempotency-key"]);
+    if (keys.length === 1) return route.abort();
+    if (keys.length === 2) return route.fulfill({ body: '{"attempt_id":', contentType: "application/json" });
+    return route.fulfill({ json: {
+      attempt_id: "review-attempt", score_percentage: 50, is_successful: false, xp_awarded: 0, correct_answers: 1, total_questions: 2,
+      question_feedback: [
+        { question_id: "prompt", selected_option_key: "a", is_correct: false, explanation },
+        { question_id: "identifier", selected_option_key: "a", is_correct: true, explanation: null },
+      ],
+    } });
+  });
   await page.goto("/quests");
   await page.getByRole("link", { name: /Start next quiz/ }).click();
   await page.getByRole("radio", { name: /An answer containing/ }).check();
@@ -237,6 +243,15 @@ test("a student resumes an unfinished quiz and reviews the graded answers", asyn
   await page.getByRole("radio", { name: /A function/ }).check();
   await page.getByRole("button", { name: "Review answers" }).press("Enter");
   await page.getByRole("button", { name: "Submit quiz for grading" }).press("Enter");
+  await expect(page.getByRole("alert").filter({ hasText: "API is unavailable" })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Submit quiz for grading" }).press("Enter");
+  await expect(page.getByRole("alert").filter({ hasText: "quiz result could not be read" })).toBeVisible();
+  await page.getByRole("button", { name: "Submit quiz for grading" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Review this attempt" })).toBeVisible();
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).toBe(keys[0]);
   await expect(page.getByText(explanation)).toHaveCount(0);
   await page.getByRole("button", { name: "Review this attempt" }).press("Enter");
   const review = page.getByRole("region", { name: "Attempt review" });
@@ -248,6 +263,14 @@ test("a student resumes an unfinished quiz and reviews the graded answers", asyn
   await expect(page.getByRole("heading", { name: "Quiz not passed · 1 of 2 correct" })).toBeFocused();
   await page.getByRole("button", { name: "Retry quiz" }).press("Enter");
   await expect(page.getByRole("radio", { name: /An answer containing/ })).not.toBeChecked();
+  await page.getByRole("radio", { name: /An answer containing/ }).check();
+  await page.getByRole("button", { name: "Next question" }).press("Enter");
+  await page.getByRole("radio", { name: /A function/ }).check();
+  await page.getByRole("button", { name: "Review answers" }).press("Enter");
+  await page.getByRole("button", { name: "Submit quiz for grading" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Review this attempt" })).toBeVisible();
+  expect(keys[3]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(keys[3]).not.toBe(keys[0]);
 });
 
 test("students can recover both types of Arena requests and return to the editor after a failed attempt", async ({ page }) => {

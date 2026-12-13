@@ -1,6 +1,6 @@
 """Live multi-role QA run: throwaway accounts exercise the whole system, then vanish.
 
-Creates an isolated QA course with its own administrator, instructor and N students
+Creates an isolated QA Workshop and course with an administrator, instructor and N students
 (real Supabase sign-in accounts). It drives every role through the running API,
 grading worker, Judge0 and database, checks that all roles report the same facts,
 measures response and grading times, and removes everything it created.
@@ -12,7 +12,7 @@ Run from backend/ while ByteQuest is running (START-BYTEQUEST.bat):
     .venv\\Scripts\\python tests\\qa_live_multi_role.py --cleanup           # remove a kept QA class
 
 It never edits existing accounts, courses or activities. While a run is in progress
-(or kept), its QA students appear on the Python leaderboard. Sign-in details for a
+(or kept), its QA students appear on the Workshop leaderboard. Sign-in details for a
 kept run are written to logs/qa/accounts.json, which git ignores. Restricted to
 local services. No AI (Gemini) calls are made.
 """
@@ -224,7 +224,7 @@ class Session:
 # ---------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------
-async def instructor_builds_course(s: Session, admin: str, instructor: str, state: dict, run: str) -> dict:
+async def instructor_publishes_workshop(s: Session, admin: str, instructor: str, state: dict, run: str) -> tuple[dict, dict]:
     course = await s.call(admin, "POST", "/admin/courses", json={"code": f"QA-{run.upper()}", "title": f"QA run {run}"})
     course_id = course.json()["course"]["id"]
     state["course_id"] = course_id
@@ -233,6 +233,11 @@ async def instructor_builds_course(s: Session, admin: str, instructor: str, stat
         if account["role"] in {"instructor", "student"} and not account["outside_course"]:
             await s.call(admin, "POST", "/admin/assignments", json={
                 "profile_id": account["id"], "course_id": course_id, "member_role": account["role"]})
+    created_workshop = await s.call(instructor, "POST", "/workshops", json={
+        "name": f"QA Python Workshop {run}", "language": "python",
+    })
+    created_workshop.raise_for_status()
+    workshop = created_workshop.json()
 
     def challenge(title: str, pass_mark: int | None) -> dict:
         return {"course_id": course_id, "activity_type": "challenge", "language": "python", "title": title, "topic_concept": "QA arithmetic",
@@ -251,34 +256,45 @@ async def instructor_builds_course(s: Session, admin: str, instructor: str, stat
                  "topic_concept": "QA concepts", "problem_statement": "Answer three short concept questions.",
                  "difficulty_level": 1, "xp_reward": 25, "quiz_questions": QUIZ},
     }.items():
-        created = await s.call(instructor, "POST", "/faculty/activities", json=payload)
+        created = await s.call(instructor, "POST", "/faculty/activities", json={**payload, "workshop_id": workshop["id"]})
+        created.raise_for_status()
         ids[key] = created.json()["activity"]["activity_id"]
         if key != "quiz":
             verified = await s.call(instructor, "POST", f"/faculty/activities/{ids[key]}/verify")
             if not verified.json().get("activity", {}).get("judge0_verified", True):
                 s.failures.append(f"Judge0 did not verify the reference solution for {key}")
-        await s.call(instructor, "POST", f"/faculty/activities/{ids[key]}/publish",
-                     json={"confirm": True, "preview_confirmed": True})
+        published = await s.call(instructor, "POST", f"/faculty/activities/{ids[key]}/publish",
+                                 json={"confirm": True, "preview_confirmed": True})
+        published.raise_for_status()
     state["activities"] = ids
     save_state(state)
-    return ids
+    return workshop, ids
+
+
+async def join_workshop(s: Session, token: str, workshop: dict) -> None:
+    onboarded = await s.call(token, "PUT", "/profile/onboarding", student=True, json={"year_level": 1, "semester": 1})
+    onboarded.raise_for_status()
+    joined = await s.call(token, "POST", "/workshops/join", student=True, json={"code": workshop["join_code"]})
+    joined.raise_for_status()
+    await s.call(token, "GET", "/pilot/dashboard", student=True)
+    await s.call(token, "GET", "/quests", student=True)
 
 
 async def student_session(s: Session, account: dict, ids: dict, timings: dict) -> None:
     token, plan = account["token"], PERSONAS[account["persona"]]
-    await s.call(token, "PUT", "/profile/onboarding", student=True,
-                 json={"enrolled_language": "python", "year_level": 1, "semester": 1})
-    await s.call(token, "GET", "/pilot/dashboard", student=True)
-    await s.call(token, "GET", "/quests", student=True)
     for key in ("double", "pass60"):
         for code_name in plan[key]:
-            _, waited = await s.graded(token, ids[key], CODE[code_name], dry_run=True)
-            timings["sample"].append(waited)
             _, waited = await s.graded(token, ids[key], CODE[code_name], dry_run=False)
             timings["official"].append(waited)
+            _, waited = await s.graded(token, ids[key], CODE[code_name], dry_run=True)
+            timings["sample"].append(waited)
     answers = {f"q{i}": ("A" if i <= plan["quiz"] else "B") for i in (1, 2, 3)}
-    await s.call(token, "POST", "/quests/submit-quiz", student=True,
-                 json={"activity_id": ids["quiz"], "answers": answers, "time_spent_seconds": 30})
+    request = {"activity_id": ids["quiz"], "answers": answers, "time_spent_seconds": 30}
+    headers = {"Idempotency-Key": f"qa-quiz-{uuid.uuid4().hex}"}
+    first = await s.call(token, "POST", "/quests/submit-quiz", student=True, headers=headers, json=request)
+    replay = await s.call(token, "POST", "/quests/submit-quiz", student=True, headers=headers, json=request)
+    if first.json() != replay.json():
+        s.failures.append("Replaying a concept check returned a different result.")
 
 
 async def run(students: int, keep: bool) -> int:
@@ -308,14 +324,15 @@ async def run(students: int, keep: bool) -> int:
         async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=5),
                                      limits=httpx.Limits(max_connections=60)) as client:
             s = Session(client, api)
-            ids = await instructor_builds_course(s, admin["token"], instructor["token"], state, run_id)
-            print("Course built. Students working concurrently...")
+            workshop, ids = await instructor_publishes_workshop(s, admin["token"], instructor["token"], state, run_id)
+            await asyncio.gather(*(join_workshop(s, account["token"], workshop) for account in by_role["student"]))
+            print("Workshop joined. Starting the concurrent official grading burst...")
             started = time.perf_counter()
             await asyncio.gather(*(student_session(s, account, ids, timings) for account in by_role["student"]))
             report["student_phase_seconds"] = round(time.perf_counter() - started, 1)
             print(f"Students done in {report['student_phase_seconds']} s. Checking every role's view...")
             outside = signed_token(by_role["outside"][0]["id"])
-            await verify(s, report, admin, instructor, by_role["student"], ids, state["course_id"], outside)
+            await verify(s, report, admin, instructor, by_role["student"], ids, state["course_id"], workshop["id"], outside)
         report["latency"] = {label: summary(values) for label, values in sorted(s.latency.items())}
         report["grading_seconds"] = {kind: summary(values) for kind, values in timings.items()}
         report["grading_timing"] = {label: summary(values) for label, values in sorted(s.grading_timing.items())}
@@ -337,7 +354,7 @@ async def run(students: int, keep: bool) -> int:
 # Cross-role checks against the database's own record
 # ---------------------------------------------------------------------------
 async def verify(s: Session, report: dict, admin: dict, instructor: dict, students: list[dict],
-                 ids: dict, course_id: str, outside_token: str) -> None:
+                 ids: dict, course_id: str, workshop_id: str, outside_token: str) -> None:
     def check(name: str, ok: bool, detail: str = "") -> None:
         report["checks"].append({"check": name, "ok": bool(ok), "detail": detail})
 
@@ -345,7 +362,8 @@ async def verify(s: Session, report: dict, admin: dict, instructor: dict, studen
     student_ids = [a["id"] for a in students]
     with SessionLocal() as db:
         rows = db.execute(text(
-            "select student_id::text, activity_id::text, is_successful, xp_awarded, exam_attempt_id from public.activity_attempts "
+            "select student_id::text, activity_id::text, is_successful, xp_awarded, submission_job_id::text "
+            "from public.activity_attempts "
             "where student_id = any(cast(:ids as uuid[]))"), {"ids": student_ids}).all()
         xp = dict(db.execute(text("select id::text, xp_points from public.profiles where id = any(cast(:ids as uuid[]))"),
                              {"ids": student_ids}).all())
@@ -353,21 +371,19 @@ async def verify(s: Session, report: dict, admin: dict, instructor: dict, studen
             "select sb.student_id::text, coalesce(sum(b.xp_bonus), 0) from public.student_badges sb "
             "join public.badges b on b.id = sb.badge_id where sb.student_id = any(cast(:ids as uuid[])) "
             "group by sb.student_id"), {"ids": student_ids}).all())
-        job_states = Counter(status for (status,) in db.execute(text(
-            "select status from public.submission_jobs where student_id = any(cast(:ids as uuid[]))"),
-            {"ids": student_ids}).all())
+        jobs = db.execute(text("select id::text, status, dry_run_only from public.submission_jobs "
+                               "where student_id = any(cast(:ids as uuid[]))"), {"ids": student_ids}).all()
     passed, attempts, earned = defaultdict(set), Counter(), Counter()
     practice_counts = Counter()
     practice_passes = set()
-    for sid, aid, ok, awarded, exam_attempt_id in rows:
+    for sid, aid, ok, awarded, _ in rows:
         attempts[sid] += 1
         earned[sid] += int(awarded or 0)
         if ok:
             passed[sid].add(key_of[aid])
-        if exam_attempt_id is None:
-            practice_counts[sid, aid] += 1
-            if ok:
-                practice_passes.add((sid, aid))
+        practice_counts[sid, aid] += 1
+        if ok:
+            practice_passes.add((sid, aid))
 
     # 1. Every persona got exactly the outcome its answers deserve (pass marks, quiz threshold).
     wrong = [f"{a['persona']}: {sorted(passed[a['id']])}" for a in students
@@ -378,16 +394,26 @@ async def verify(s: Session, report: dict, admin: dict, instructor: dict, studen
            if xp.get(a["id"]) != earned[a["id"]] + int(badge_bonus.get(a["id"], 0))]
     check("Profile XP = challenge/quiz XP + badge bonuses", not off, ", ".join(off[:5]))
     # 3. Grading pipeline: nothing failed or stuck.
-    check("Every grading job completed", set(job_states) <= {"completed"}, dict(job_states).__repr__())
+    expected_official = sum(len(PERSONAS[a["persona"]][key]) for a in students for key in ("double", "pass60"))
+    official_jobs = {job_id for job_id, _, sample in jobs if not sample}
+    job_states = Counter(status for _, status, _ in jobs)
+    check("Every grading job completed", job_states == {"completed": expected_official * 2}, str(dict(job_states)))
+    check("Every official job has one grade and sample runs have no grades",
+          len(official_jobs) == expected_official and
+          Counter(job_id for _, _, _, _, job_id in rows if job_id) == Counter(official_jobs) and
+          all(practice_counts[a["id"], ids[key]] == len(PERSONAS[a["persona"]][key])
+              for a in students for key in ("double", "pass60")))
+    check("Every concept check has one grade after retry", all(practice_counts[sid, ids["quiz"]] == 1 for sid in student_ids))
 
     # 4. Student views agree with the record.
     mismatched = []
+    leaderboard = f"/quests/leaderboard?workshop_id={workshop_id}"
     for account in students:
         token = account["token"]
         quests = (await s.call(token, "GET", "/quests", student=True)).json()
         done = {key_of[q["id"]] for q in quests if q["id"] in key_of and q["is_completed"]}
         profile = (await s.call(token, "GET", "/profile/me", student=True)).json()
-        board = (await s.call(token, "GET", "/quests/leaderboard", student=True)).json()
+        board = (await s.call(token, "GET", leaderboard, student=True)).json()
         for path in ("/quests/progress", "/quests/mastery-map", "/quests/progress-recap?days=7",
                      "/quests/codex", "/gamification/state", "/profile/me/analytics"):
             await s.call(token, "GET", path, student=True)
@@ -395,13 +421,28 @@ async def verify(s: Session, report: dict, admin: dict, instructor: dict, studen
                 or (board.get("you") or {}).get("xp_points") != xp[account["id"]]:
             mismatched.append(account["persona"])
     check("Quest list, profile and leaderboard agree with the record", not mismatched, ", ".join(mismatched[:5]))
-    board = (await s.call(students[0]["token"], "GET", "/quests/leaderboard", student=True)).json()
+    board = (await s.call(students[0]["token"], "GET", leaderboard, student=True)).json()
     totals = [entry["xp_points"] for entry in board["entries"]]
     ranks_ok = totals == sorted(totals, reverse=True) and all(
         entry["rank"] == 1 + sum(other > entry["xp_points"] for other in totals) for entry in board["entries"])
     check("Leaderboard is ordered by XP with tied ranks shared", ranks_ok)
     leaked = [body for body in s.student_bodies if HIDDEN_IN in body or HIDDEN_OUT in body]
     check("Hidden test cases never reached a student", not leaked, f"{len(leaked)} responses")
+    workshop_path = f"/workshops/{workshop_id}"
+    workshop_progress = (await s.call(instructor["token"], "GET", workshop_path + "/progress")).json()
+    workshop_rows = {row["id"]: row["states"] for row in workshop_progress["students"]}
+    check("Workshop Progress agrees with the grade records", set(workshop_rows) == set(student_ids) and all(
+        workshop_rows[sid].get(aid) == ("solved" if (sid, aid) in practice_passes else
+                                       "attempted" if practice_counts[sid, aid] else "not_started")
+        for sid in student_ids for aid in ids.values()))
+
+    outside_quests = (await s.call(outside_token, "GET", "/quests", student=True)).json()
+    outside_quiz = await s.call(outside_token, "POST", "/quests/submit-quiz", expect=(404,), student=True,
+                                json={"activity_id": ids["quiz"], "answers": {"q1": "A"}})
+    outside_workshop = await s.call(outside_token, "GET", workshop_path, expect=(404,), student=True)
+    check("An outside student cannot see or submit Workshop activities",
+          outside_quiz.status_code == outside_workshop.status_code == 404 and
+          not set(key_of).intersection(row["id"] for row in outside_quests))
 
     # 5. Instructor views agree with the record.
     perf = (await s.call(instructor["token"], "GET", f"/faculty/performance?course_id={course_id}")).json()
@@ -488,30 +529,15 @@ async def verify(s: Session, report: dict, admin: dict, instructor: dict, studen
     ]
     check("Each role is refused the other roles' pages", all(r.status_code == 403 for r in denied))
 
-    # Run an actual released exam after the practice/XP checks so its rewards cannot affect them.
-    from qa_mixed_exam_load import prepare_exam, save_exam, report_exam_grading
-    from app.models.entities import Exam
-    tokens = [student["token"] for student in students]
-    exam_id = await prepare_exam(s, instructor["token"], tokens, ids)
-    detail_path = f"/exams/instructor/{exam_id}"
-    before = (await s.call(instructor["token"], "GET", detail_path)).json()
-    check("An exam without released results has no class summary", before["summary"] is None)
-    submissions = await asyncio.gather(*(save_exam(s, token, exam_id) for token in tokens[:2]))
-    await asyncio.gather(*(s.call(token, "POST", f"/exams/attempts/{aid}/submit", student=True)
-                           for token, aid in zip(tokens, submissions)))
-    await report_exam_grading(exam_id, len(submissions), None)
-    with SessionLocal.begin() as db:
-        db.get(Exam, uuid.UUID(exam_id)).closes_at = datetime.now(timezone.utc) - timedelta(seconds=1)
-    await s.call(instructor["token"], "POST", detail_path + "/release")
-    released = (await s.call(instructor["token"], "GET", detail_path)).json()
-    results = [r for student in released["students"] for r in student["results"] if r["results_released"]]
-    exam_summary = released["summary"]
-    check("Exam summary matches released results, item passes and assigned learners",
-          len(results) == exam_summary["submitted"] == len(submissions) and exam_summary["assigned"] == len(tokens)
-          and exam_summary["average_percent"] == sum(100*r["score"]/r["max_score"] for r in results)/len(results)
-          and exam_summary["score_bands"][-1]["count"] == len(submissions)
-          and len(exam_summary["items"]) == 2
-          and all(i["passed"] == i["attempted"] == len(submissions) for i in exam_summary["items"]))
+    token = students[0]["token"]
+    left = await s.call(token, "DELETE", workshop_path + "/membership", expect=(204,), student=True)
+    quests = (await s.call(token, "GET", "/quests", student=True)).json()
+    profile = (await s.call(token, "GET", "/profile/me", student=True)).json()
+    history = (await s.call(token, "GET", "/profile/me/analytics", student=True)).json()["student"]["recent_attempts"]
+    check("Leaving a Workshop removes access while keeping earned XP and attempt history",
+          left.status_code == 204 and not set(key_of).intersection(row["id"] for row in quests)
+          and profile["xp_points"] == xp[students[0]["id"]]
+          and bool(set(key_of).intersection(row["activity_id"] for row in history)))
 
 
 def summary(values: list[float]) -> dict:
@@ -557,10 +583,11 @@ def cleanup() -> None:
             db.execute(text("delete from public.audit_events where actor_id = any(cast(:ids as uuid[])) "
                             "or course_id = cast(:course as uuid)"), params)
             db.execute(text("delete from public.activity_attempts where student_id = any(cast(:ids as uuid[]))"), params)
+            # Older kept rehearsals may still have an exam owned by a synthetic instructor.
             db.execute(text("delete from public.exams where created_by = any(cast(:ids as uuid[]))"), params)
-            db.execute(text("delete from public.workshops where created_by = any(cast(:ids as uuid[]))"), params)
             db.execute(text("delete from public.learning_activities where created_by = any(cast(:ids as uuid[])) "
                             "or course_id = cast(:course as uuid)"), params)
+            db.execute(text("delete from public.workshops where created_by = any(cast(:ids as uuid[]))"), params)
             if course_id:
                 db.execute(text("delete from public.courses where id = cast(:course as uuid)"), params)
                 announcement_table = db.scalar(text("select to_regclass('public.course_announcements')"))

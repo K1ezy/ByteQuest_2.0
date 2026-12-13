@@ -16,7 +16,7 @@ from app.core.database import get_db
 from app.models.entities import ActivityAttempt, ActivityKind, CourseMember, HintUse, LearningActivity, Profile, ReviewState
 from app.services.course_access import resolve_workspace_course
 from app.services.workspace_common import activity_state, as_aware, iso
-from app.services.attempt_visibility import practice_attempt_clause
+from app.services.attempt_visibility import practice_attempt_clause, ranked_practice_attempts
 from app.services.workspace_queries import SCORE_BANDS, STUCK_ATTEMPTS, activity_health, practice_cells, score_band_index, class_snapshot, enrolled_students, practice_attempts_by_student, published_activity_ids, scoped_activities, workshop_languages_by_profile
 from app.services.gamification.insights import GamificationInsights, course_insights
 from app.services.gamification.quiz_content import parse_quiz_questions
@@ -322,21 +322,17 @@ def activity_analysis(
 
     student_ids = [student.id for student in enrolled_students(db, course.id)]
     is_quiz = activity.activity_type == ActivityKind.quiz
-    # Number practice attempts after filtering. Exam rows share the stored
-    # attempt-number sequence and would otherwise change the first-try metrics.
+    ranked = ranked_practice_attempts(
+        ActivityAttempt.activity_id == activity.id,
+        ActivityAttempt.student_id.in_(student_ids),
+    )
     attempts = select(
         ActivityAttempt.student_id,
         ActivityAttempt.score_percentage,
         ActivityAttempt.is_successful,
         ActivityAttempt.quiz_answers_json,
-        func.row_number().over(
-            partition_by=ActivityAttempt.student_id, order_by=ActivityAttempt.attempt_number,
-        ).label("practice_number"),
-    ).where(
-        ActivityAttempt.activity_id == activity.id,
-        ActivityAttempt.student_id.in_(student_ids),
-        practice_attempt_clause(),
-    ).subquery()
+        ranked.c.practice_number,
+    ).join(ranked, ranked.c.attempt_id == ActivityAttempt.id).subquery()
     by_student = db.execute(
         select(
             attempts.c.student_id,

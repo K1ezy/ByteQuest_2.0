@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from app.models.entities import (
     LearningActivity,
     Profile,
     ProgrammingLang,
+    QuizSubmissionReceipt,
     ReviewState,
     StudentBadge,
     TestCase,
@@ -391,12 +392,39 @@ def list_published_quests(
 def submit_conceptual_quiz(
     request: Request,
     payload: QuizSubmissionRequest,
+    idempotency_key: str | None = Header(default=None, min_length=8, max_length=100),
     current_user: Profile = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> QuizSubmissionResponse:
     """Grade an enrolled student's quiz and record the result atomically."""
     _ensure_student(current_user)
     accepted_at = datetime.now(timezone.utc)
+    # Serialize this student's receipts, attempt numbers and XP with other grades.
+    student = (
+        db.query(Profile)
+        .filter(Profile.id == current_user.id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    if idempotency_key is not None:
+        prior = (
+            db.query(QuizSubmissionReceipt, ActivityAttempt)
+            .join(ActivityAttempt, ActivityAttempt.id == QuizSubmissionReceipt.attempt_id)
+            .filter(QuizSubmissionReceipt.student_id == student.id,
+                    QuizSubmissionReceipt.idempotency_key == idempotency_key)
+            .one_or_none()
+        )
+        if prior is not None:
+            receipt, attempt = prior
+            if (attempt.activity_id != payload.activity_id or attempt.quiz_answers_json != payload.answers
+                    or attempt.time_spent_seconds != payload.time_spent_seconds):
+                raise HTTPException(status_code=409, detail={
+                    "code": "idempotency_conflict",
+                    "message": "This submission key was already used for a different quiz submission.",
+                })
+            return QuizSubmissionResponse.model_validate(receipt.response_json)
+
     activity = (
         db.query(LearningActivity)
         .filter(
@@ -437,15 +465,6 @@ def submit_conceptual_quiz(
     score_pct = round(correct_count / total_questions * 100.0, 2)
     is_successful = score_pct >= QUIZ_MASTERY_SCORE
 
-    # Serialize this student's XP and attempt-number updates across simultaneous
-    # quiz and code submissions. The lock is held through the final commit.
-    student = (
-        db.query(Profile)
-        .filter(Profile.id == current_user.id)
-        .with_for_update()
-        .populate_existing()
-        .one()
-    )
     attempt_count = (
         db.query(func.count(ActivityAttempt.id))
         .filter(
@@ -489,9 +508,6 @@ def submit_conceptual_quiz(
     recommendation = determine_next_task_rule_based(
         db, student, activity, new_attempt
     )
-    db.commit()
-    db.refresh(new_attempt)
-    db.refresh(student)
     response_payload = QuizSubmissionResponse(
         attempt_id=new_attempt.id,
         attempt_number=new_attempt.attempt_number,
@@ -509,6 +525,14 @@ def submit_conceptual_quiz(
         new_badge_details=[UnlockedBadgeDetail(**item) for item in badge_details],
         next_step_recommendation=NextStepRecommendation(**recommendation),
     )
+    if idempotency_key is not None:
+        db.add(QuizSubmissionReceipt(
+            student_id=student.id,
+            idempotency_key=idempotency_key,
+            attempt_id=new_attempt.id,
+            response_json=response_payload.model_dump(mode="json"),
+        ))
+    db.commit()
     record_shadow_prediction(
         db,
         student=student,

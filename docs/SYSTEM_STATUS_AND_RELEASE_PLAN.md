@@ -134,18 +134,20 @@ Complete these on the designated hosted stack. Record the release revision, envi
 
 | Gate | Evidence required to pass | Suggested owner | Status |
 | --- | --- | --- | --- |
-| **G1. Candidate and hosted deployment** | One frozen revision produces both builds. VPS, TLS and DNS pass preflight. Pilot migrations, Auth redirects and private storage are verified. The Vercel preview uses the matching API and both app versions are recorded. | Release operator | Open. RC1 is frozen and verified locally. Hosting and target verification remain pending. |
-| **G2. Role and privacy acceptance** | Synthetic student, instructor and admin finish the hosted critical journeys. Separate course accounts confirm access isolation. Test password recovery, session cleanup, keyboard flows, one physical phone and instructor CSV. | QA and instructor representative | Open. Partial local walkthroughs recorded. |
-| **G3. Grading, exams and content** | Publish the reviewed starter content for each pilot track. Verify correct and incorrect submissions, visible-case privacy, quiz and coding exam autosave, the exam-time study help pause, expiry, marking, release, retake and matching scores and XP. | Instructor and grading operator | Open. Local live evidence recorded. |
-| **G4. Classroom capacity and incident response** | Rehearse simultaneous grading on the actual VPS at the expected class size. Record queue wait and total grading times, failures, resource use, and acceptable targets agreed before the run. Demonstrate recovery from a stopped worker and an unavailable sandbox. | Infrastructure operator | Open. Local 30-account baseline available. |
-| **G5. Backup and restore** | Recover synthetic database state, test Auth, and private PDF files in a separate project. Verify application sign-in, access, downloads and a test submission. Record recoverable data age and actual recovery time. | Recovery operator | Open. Partial local restore recorded. |
+| **G1. Candidate and hosted deployment** | Freeze one revision after its regression suites pass. Build the frontend and API and apply migrations from that revision. Record both builds, the migration version, VPS preflight, DNS, TLS, Auth redirects and private storage. | Release operator | Open. Hosted deployment and target verification pending. |
+| **G2. Role and privacy acceptance** | Use synthetic student, instructor and administrator accounts to sign in, recover a password, join a Workshop by code, and open only authorized activities and PDFs. Verify shared-workstation sign-out and use a signed-in physical phone and keyboard to navigate from Next up through results. Confirm teacher-only reporting and CSV. | QA and instructor representative | Open. Hosted walkthrough pending. |
+| **G3. Workshop content, grading and reporting** | Publish a reviewed concept check and coding challenge in each pilot Workshop language. Verify quiz resume and result replay, coding drafts after reconnect, sample runs and official grading, pass marks, XP, and hidden-case privacy. Reconcile student results, Workshop Progress, Gradebook and Activity Analysis. | Instructor and grading operator | Open. Hosted grading and reporting pending. |
+| **G4. Classroom capacity and incident response** | Rehearse 30 simultaneous official submissions directly against the VPS API with the pilot language mix. Record queue wait, execution and end-to-end grading p50/p95, errors and resource use against targets agreed before the run. Restart a stopped worker and restore a briefly unavailable Judge0. Every accepted official job must have exactly one grade. | Infrastructure operator | Open. Hosted capacity and recovery pending. |
+| **G5. Backup and restore** | Restore synthetic Auth accounts, the Workshop, its attempts and a private PDF into an isolated project. Sign in there, verify membership and the PDF download, and submit an activity. Record recoverable data age and recovery time. | Recovery operator | Open. Hosted restore pending. |
 | **G6. Scope, operations and launch approval** | Freeze included languages, content, roles, and features. Set the operator and escalation contacts. If tutor is included, pass its hosted evaluation. Confirm the required institutional and participant approvals if the pilot collects study data. Record the final go/no-go decision. | Project lead and faculty adviser | Open. Runbooks and defaults available. |
 
-Core pilot scope can use deterministic recommendations, in-app exam notices and administrator-led archiving. Research forecasting, outbound exam email, a separate notification inbox and instructor self-service archiving are outside the current rehearsal scope. Supabase Auth password recovery has its own mail setup. [Pilot runbook](PILOT_OPERATOR_RUNBOOK.md) · [Recovery runbook](PHASE7_BACKUP_RESTORE_RUNBOOK.md) · [Manuscript checklist](BYTEQUEST_MANUSCRIPT_ALIGNMENT_CHECKLIST.md)
+Core pilot scope covers Workshop announcements, deterministic recommendations, manually reviewed activities and administrator-led archiving. Keep research collection and forecasting disabled pending approval. Supabase Auth password recovery has its own mail setup. [Pilot runbook](PILOT_OPERATOR_RUNBOOK.md) · [Recovery runbook](PHASE7_BACKUP_RESTORE_RUNBOOK.md) · [Manuscript checklist](BYTEQUEST_MANUSCRIPT_ALIGNMENT_CHECKLIST.md)
 
 ## 6. Prioritized improvement backlog
 
 **P0** is required for the stated release gate. Conditional P0 applies only when that feature or workflow is included. **P1** improves reliability, usability, or operability and can be scheduled by measured impact. **P2** is a scope or scale decision. Checkbox status here is a proposed work queue. Use Section 5 for the launch decision.
+
+The backlog includes historical work from earlier candidates that shipped exams. The current Workshop rehearsal and gate criteria are in Sections 5 and 7.
 
 ### Backend API design and correctness
 
@@ -267,10 +269,9 @@ Core pilot scope can use deterministic recommendations, in-app exam notices and 
 
 ### Local completion order
 
-1. Improve AI authoring, tutoring, and recovery from provider failures. Review drafts and hints across Python, C++, and Java with synthetic material.
-2. Finish grading and exam recovery checks under interruption and concurrency. Verify reconnect at the exam cutoff, exclusive worker claims, safe retries, and one grade and eligible XP award per attempt.
-3. Walk through the student, instructor, and administrator flows in the local browser. Prioritize expired sessions, unsaved edits, stale schedules, course switching, and mobile and keyboard access.
-4. Verify the introductory content and grading rules, and rerun the full suites and offline startup on the final local revision. Record a successor to RC1 when those checks pass.
+1. Run the database-backed backend suite, frontend checks, production build and browser layout suite on the candidate.
+2. Rehearse Workshop publishing, joining, quizzes, grading and instructor reports with synthetic accounts. Check draft recovery, same-tab account changes, retry behavior and one grade per accepted official job.
+3. Record the passing candidate revision. Use its frontend, backend and migrations for the hosted checks.
 
 ### Scope for the first hosted rehearsal
 
@@ -278,10 +279,10 @@ Use a synthetic technical rehearsal with a 30-learner load target based on the e
 
 | Area | Rehearsal scope |
 | --- | --- |
-| Curriculum | Beginner Python, C++, and Java. Use the reviewed starter challenges for input, arithmetic and conditions, and include a conceptual quiz and a timed coding exam. Have the pilot instructor approve the course assignments and final lesson selection. |
-| Core workflows | Account provisioning and recovery, enrollment and removal, PDF upload and access, draft review and publish, sample and official grading, quiz, exam autosave and retake, result release, gradebook, XP and administrator monitoring. |
-| AI | Exercise PDF-to-draft authoring, course-grounded chat, failed-sample hints, the five-hint allowance, and the exam-time pause with synthetic material and a separately configured provider budget. Enable classroom use only after hosted verification and faculty review. |
-| Research and operations | Leave research collection and forecasting disabled. Use in-app exam notices and administrator-led archiving. Keep backup recovery testing in a separate project. |
+| Curriculum | Reviewed beginner activities in each approved Workshop language. Include a concept check and a coding challenge on input, arithmetic or conditions. Have the instructor approve the activities and lessons. |
+| Core workflows | Account recovery, Workshop joining and removal, private PDF access, instructor verification and publication, sample and official runs, concept check resume and retry, Progress, Gradebook, Activity Analysis, XP and administrator monitoring. |
+| AI | If included, use synthetic material and a separately configured provider budget to verify grounded chat and coding hints. Enable classroom use after hosted verification and faculty review. |
+| Research and operations | Keep research collection and forecasting disabled until separately approved. Use Workshop announcements and administrator-led archiving. Rehearse backup recovery in a separate project. |
 
 ### RC1 verification record
 
@@ -296,14 +297,16 @@ On 18 November 2026, the local branch `codex/pilot-rc1` and tag `bytequest-pilot
 
 ### Release steps
 
-1. **Freeze the release candidate.** RC1 completed the scoped local checks on the recorded revision. Use that revision for the hosted rehearsal or record a new candidate and rerun the affected checks after further changes.
-2. **Stand up the hosted rehearsal environment.** Use the designated Sydney project unless the owner chooses a new Singapore target. Provision the VPS, set DNS and HTTPS, apply reviewed migrations, verify Auth and Storage, and connect the Vercel preview.
-3. **Run hosted workflow, content and failure checks.** Use synthetic accounts and the published starter pack. Exercise role boundaries, exams, grading, recovery and optional AI in the same environment the class will use.
+1. **Freeze the release candidate.** Record a revision for the current Workshop workflows after the local verification suites pass. Build the two apps and apply migrations from the same revision.
+2. **Stand up the hosted rehearsal environment.** Confirm the designated Supabase project, provision the VPS, set DNS and HTTPS, apply reviewed migrations, verify Auth and Storage, and connect the Vercel preview.
+3. **Run hosted workflow, content and failure checks.** Use synthetic accounts and the published Workshop starter activities. Exercise role access, grading, recovery, reporting and optional AI in the same environment the class will use.
 4. **Measure capacity and prove recovery.** Test expected concurrency with the actual hardware and network. Complete the separate project restore and record the operator handover.
 5. **Make the classroom go/no-go decision.** Close all six gates and record scope, owners, and the final acceptance record. Collect thesis evidence only within the approved scope.
 6. **Decide on broader release after pilot evidence.** Close findings from participants, verify the broader capacity target and production ownership, and record the release decision.
 
 Before scheduling the hosted rehearsal, record the expected class size, pilot languages and lessons, whether the tutor is included, the grading wait the instructor can accept, and the recovery targets and owners. Confirm whether the exercise is a technical pilot, an approved thesis study, or both. These choices determine which tests and approvals must be recorded.
+
+After the rehearsal, observe the instructor publishing an activity and using **Performance** to choose whom to follow up with. Ask students to join a Workshop, find **Next up**, resume work and explain their feedback. Record where participants need help and address the first repeated obstacle. Use the existing Takeaways and roster filters in the walkthrough.
 
 ### Updating this report
 

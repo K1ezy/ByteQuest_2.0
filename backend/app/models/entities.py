@@ -425,6 +425,16 @@ class ActivityAttempt(Base):
     activity = relationship("LearningActivity", back_populates="attempts")
 
 
+class QuizSubmissionReceipt(Base):
+    __tablename__ = "quiz_submission_receipts"
+
+    student_id = Column(UUID(as_uuid=True), ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True)
+    idempotency_key = Column(String(100), primary_key=True)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("activity_attempts.id", ondelete="CASCADE"),
+                        nullable=False, unique=True)
+    response_json = Column(JSONB, nullable=False)
+
+
 class ConceptReview(Base):
     __tablename__ = "concept_reviews"
 

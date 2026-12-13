@@ -574,6 +574,47 @@ def test_quiz_submission_returns_review_of_submitted_choices_without_an_answer_k
     ]
 
 
+def test_quiz_submission_replays_the_committed_result_without_charging_again(flow):
+    client, new_session, users = flow
+    student_id = users["student"]
+    with new_session() as db:
+        activity_id = _quiz(db, users["instructor"])
+        _published_activity(db, activity_id)
+        db.commit()
+
+    url = "/api/v1/quests/submit-quiz"
+    headers = {**_token(student_id), "Idempotency-Key": "quiz-retry-one"}
+    payload = {"activity_id": str(activity_id), "answers": {"q1": "A", "q2": "A", "q3": "A"}}
+    submitted = client.post(url, headers=headers, json=payload)
+    assert submitted.status_code == 200, submitted.text
+    original = submitted.json()
+    assert original["is_successful"] and original["xp_awarded"] > 0
+
+    with new_session() as db:
+        db.get(LearningActivity, activity_id).closes_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    replayed = client.post(url, headers=headers, json=payload)
+    assert replayed.status_code == 200 and replayed.json() == original
+    conflict = client.post(url, headers=headers, json={**payload, "answers": {"q1": "B"}})
+    assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "idempotency_conflict"
+    assert client.post(url, headers={**headers, "Idempotency-Key": "quiz-retake-one"}, json=payload).status_code == 409
+
+    with new_session() as db:
+        assert db.query(ActivityAttempt).filter_by(student_id=student_id, activity_id=activity_id).count() == 1
+        assert db.get(Profile, student_id).xp_points == original["new_total_xp"]
+        assert db.scalar(text("SELECT sum(used) FROM public.api_rate_counters "
+                              "WHERE action = 'quiz_submit' AND scope_id = :student"), {"student": str(student_id)}) == 1
+        assert not db.scalar(text("SELECT has_table_privilege('authenticated', 'public.quiz_submission_receipts', 'SELECT')"))
+        db.get(LearningActivity, activity_id).closes_at = None
+        db.commit()
+
+    retake = client.post(url, headers={**headers, "Idempotency-Key": "quiz-retake-one"}, json=payload)
+    assert retake.status_code == 200, retake.text
+    assert retake.json()["attempt_id"] != original["attempt_id"]
+    assert retake.json()["attempt_number"] == 2 and retake.json()["xp_awarded"] == 0
+    assert client.post(url, headers=headers, json=payload).json() == original
+
+
 def test_quest_map_reports_saved_coding_work_without_returning_source(flow):
     client, new_session, users = flow
     with new_session() as db:

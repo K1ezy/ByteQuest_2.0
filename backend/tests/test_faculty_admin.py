@@ -1483,6 +1483,58 @@ def test_school_id_availability_matches_the_signup_rule(workspace):
     assert client.post(endpoint, json={"school_id": school_id}).json() == {"available": False}
 
 
+def test_first_try_reports_agree_when_an_exam_precedes_practice(workspace):
+    client, db_session, ids = workspace
+    day = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=2)
+    with db_session() as db:
+        exam = Exam(created_by=ids["faculty"], title="Historical exam", opens_at=day - timedelta(days=2),
+                    closes_at=day - timedelta(days=1), duration_minutes=30)
+        db.add(exam)
+        db.flush()
+        historical = ExamAttempt(exam_id=exam.id, student_id=ids["student"], attempt_number=1,
+                                 status="submitted", started_at=exam.opens_at, due_at=exam.closes_at,
+                                 submitted_at=exam.closes_at, max_score=100)
+        db.add(historical)
+        db.flush()
+        activity_ids = []
+        for passes_first_try in (True, False):
+            activity = LearningActivity(
+                course_id=ids["course_a"], created_by=ids["faculty"], activity_type=ActivityKind.challenge,
+                language=ProgrammingLang.python, topic_concept="practice", title="Practice with exam history",
+                problem_statement="Write a brief program.", difficulty_level=1, xp_reward=25,
+                review_status=ReviewState.published, published_at=day - timedelta(days=3),
+            )
+            db.add(activity)
+            db.flush()
+            activity_ids.append(activity.id)
+            db.add_all([
+                ActivityAttempt(student_id=ids["student"], activity_id=activity.id, attempt_number=1,
+                                created_at=exam.closes_at, exam_attempt_id=historical.id,
+                                score_percentage=90, is_successful=True),
+                ActivityAttempt(student_id=ids["student"], activity_id=activity.id, attempt_number=2,
+                                created_at=day, score_percentage=100 if passes_first_try else 30,
+                                is_successful=passes_first_try),
+            ])
+            if not passes_first_try:
+                db.add(ActivityAttempt(student_id=ids["student"], activity_id=activity.id, attempt_number=3,
+                                       created_at=day + timedelta(hours=1), score_percentage=100, is_successful=True))
+        db.commit()
+
+    student = _token(ids["student"])
+    profile = client.get("/api/v1/profile/me/analytics", headers=student).json()["student"]
+    assert profile["first_try_passes"] == 2  # one from the fixture and one after the historical exam
+    first_tries = {row["activity_id"]: row["passed"] for row in profile["first_tries"]}
+    assert [first_tries[str(activity_id)] for activity_id in activity_ids] == [True, False]
+
+    faculty = _token(ids["faculty"])
+    for activity_id, expected in zip(activity_ids, (1.0, 0.0)):
+        analysis = client.get(f"/api/v1/faculty/activities/{activity_id}/analysis", headers=faculty).json()
+        assert analysis["first_try_pass_rate"] == expected
+    trend = client.get(f"/api/v1/faculty/ml?course_id={ids['course_a']}&scale=daily", headers=faculty).json()["trend"]
+    point = next(point for point in trend if point["date"] == day.date().isoformat())
+    assert (point["challenge"], point["challenge_count"]) == (65.0, 2)
+
+
 def test_practice_analytics_ignore_legacy_exams_even_after_release(workspace):
     client, db_session, ids = workspace
     now = datetime.now(timezone.utc)

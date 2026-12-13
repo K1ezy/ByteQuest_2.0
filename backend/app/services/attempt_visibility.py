@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from fastapi import HTTPException
-from sqlalchemy import and_, exists, or_
+from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy.sql import ColumnElement, Subquery
 
 from app.models.entities import (
     ActivityAttempt,
@@ -25,6 +26,21 @@ from app.models.entities import (
 
 def practice_attempt_clause():
     return ActivityAttempt.exam_attempt_id.is_(None)
+
+
+def ranked_practice_attempts(*scope: ColumnElement[bool]) -> Subquery:
+    """Number practice attempts within each learner and activity, ignoring exam rows.
+
+    Scope by learner or activity here. Apply outcome and reporting-date filters
+    after ranking so they cannot promote a later attempt to first try.
+    """
+    return select(
+        ActivityAttempt.id.label("attempt_id"),
+        func.row_number().over(
+            partition_by=(ActivityAttempt.student_id, ActivityAttempt.activity_id),
+            order_by=ActivityAttempt.attempt_number,
+        ).label("practice_number"),
+    ).where(practice_attempt_clause(), *scope).subquery()
 
 
 def learner_visible_attempt_clause():

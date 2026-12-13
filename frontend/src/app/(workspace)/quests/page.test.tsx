@@ -48,13 +48,17 @@ it("offers resume actions for visible saved work while keeping Next up", async (
   const synced = { ...quest, id: "synced", title: "Saved online", is_completed: false, has_code_draft: true };
   const local = { ...quest, id: "local", title: "Saved locally", is_completed: false };
   const unrelated = { ...quest, id: "other", title: "Other account draft", is_completed: false };
-  sessionStorage.setItem("bytequest:quiz-answers:quiz", JSON.stringify({ q1: "A" }));
+  const otherQuiz = { ...quiz, id: "other-quiz", title: "Other account quiz", next_up: false };
+  sessionStorage.setItem("bytequest:quiz-answers:test-student:quiz", JSON.stringify({ answers: { q1: "A" } }));
+  sessionStorage.setItem("bytequest:quiz-answers:someone-else:other-quiz", JSON.stringify({ answers: { q1: "A" } }));
+  sessionStorage.setItem("bytequest:quiz-answers:other-quiz", JSON.stringify({ q1: "A" }));
   localStorage.setItem("bytequest:draft:test-student:local", JSON.stringify({ source_code: "print(1)" }));
   localStorage.setItem("bytequest:draft:someone-else:other", JSON.stringify({ source_code: "print(2)" }));
-  mockQuests([synced, quiz, local, unrelated]);
+  mockQuests([synced, quiz, local, unrelated, otherQuiz]);
   render(<QuestsPage />);
   const quizCard = (await screen.findByRole("heading", { name: quiz.title })).closest("article")!;
   expect(within(quizCard).getByRole("link", { name: "Resume quiz" }).getAttribute("href")).toBe("/quiz/quiz");
+  expect(screen.getAllByRole("link", { name: "Resume quiz" })).toHaveLength(1);
   expect(within(quizCard).getByLabelText("Next recommended quest")).toBeTruthy();
   expect(screen.getAllByRole("link", { name: "Resume coding" }).map((link) => link.getAttribute("href")))
     .toEqual(["/arena/synced", "/arena/local"]);

@@ -124,7 +124,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
         setResumable(new Set(activities.filter((activity) => {
           if (!isStudent || activity.is_completed || activity.is_closed) return false;
           if (activity.activity_type === "quiz") {
-            return Object.keys(readQuizDraft(activity.id, activity.quiz_questions ?? [])).length > 0;
+            return Object.keys(readQuizDraft(profile.id, activity.id, activity.quiz_questions ?? []).answers).length > 0;
           }
           const local = profile.id ? readLocalDraft(profile.id, activity.id) : null;
           return local === null ? activity.has_code_draft : local !== activity.starter_code;

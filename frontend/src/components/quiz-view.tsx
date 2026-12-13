@@ -7,7 +7,8 @@ import { BadgeUnlockBanner } from "@/components/badge-unlock-banner";
 import { SuccessCelebration } from "@/components/success-celebration";
 import { apiRequest, getErrorMessage } from "@/lib/api";
 import { celebrationFor } from "@/lib/celebration";
-import { quizDraftKey, readQuizDraft } from "@/lib/practice-drafts";
+import { newRequestId } from "@/lib/network";
+import { readQuizDraft, saveQuizDraft } from "@/lib/practice-drafts";
 import type { Quest, QuizQuestion } from "@/lib/types";
 import type { UnlockedBadgeDetail } from "@/lib/workspace";
 
@@ -41,9 +42,16 @@ function getActivityHref(quest: Quest): string {
 }
 
 export default function QuizView({ activityId }: { activityId: string }) {
+  const { id: studentId, role } = useShellProfile();
+  if (role !== "student") {
+    return <p role="alert">Concept check quizzes are available to student accounts.</p>;
+  }
+  return <StudentQuiz key={`${studentId}:${activityId}`} activityId={activityId} studentId={studentId} />;
+}
+
+function StudentQuiz({ activityId, studentId }: { activityId: string; studentId: string }) {
   const [quest, setQuest] = useState<Quest | null>(null);
   const [trackActivities, setTrackActivities] = useState<Quest[]>([]);
-  const { role } = useShellProfile();
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [isReviewing, setIsReviewing] = useState(false);
@@ -53,6 +61,8 @@ export default function QuizView({ activityId }: { activityId: string }) {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [isError, setIsError] = useState(false);
+  const submissionKey = useRef<string | undefined>(undefined);
+  const inFlight = useRef(false);
   const focusHeadingOnMount = useRef(false);
   const focusHeading = useCallback((heading: HTMLHeadingElement | null) => {
     if (heading && focusHeadingOnMount.current) {
@@ -66,9 +76,6 @@ export default function QuizView({ activityId }: { activityId: string }) {
     let active = true;
     async function load() {
       try {
-        if (role !== "student") {
-          throw new Error("Concept check quizzes are available to student accounts.");
-        }
         const activities = await apiRequest<Quest[]>(`/quests?details_for=${encodeURIComponent(activityId)}`);
         if (!active) return;
         setTrackActivities(activities);
@@ -81,7 +88,8 @@ export default function QuizView({ activityId }: { activityId: string }) {
         setQuest(target);
 
         const questions = target.quiz_questions ?? [];
-        const savedAnswers = readQuizDraft(target.id, questions);
+        const { answers: savedAnswers, submissionKey: savedKey } = readQuizDraft(studentId, target.id, questions);
+        submissionKey.current = savedKey;
         if (Object.keys(savedAnswers).length > 0) {
           const unanswered = questions.findIndex(({ id }) => !Object.hasOwn(savedAnswers, id));
           setAnswers(savedAnswers);
@@ -101,20 +109,14 @@ export default function QuizView({ activityId }: { activityId: string }) {
     return () => {
       active = false;
     };
-  }, [activityId, role]);
+  }, [activityId, studentId]);
 
   function handleSelectOption(questionId: string, optionKey: string) {
-    setAnswers((prev) => {
-      const next = { ...prev, [questionId]: optionKey };
-      if (quest) {
-        try {
-          window.sessionStorage.setItem(quizDraftKey(quest.id), JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-      }
-      return next;
-    });
+    if (inFlight.current || answers[questionId] === optionKey) return;
+    const next = { ...answers, [questionId]: optionKey };
+    submissionKey.current = undefined;
+    setAnswers(next);
+    if (quest) saveQuizDraft(studentId, quest.id, { answers: next });
     setMessage("");
   }
 
@@ -147,7 +149,7 @@ export default function QuizView({ activityId }: { activityId: string }) {
   }
 
   async function handleSubmitQuiz() {
-    if (!quest) return;
+    if (!quest || inFlight.current) return;
     const questions = quest.quiz_questions ?? [];
     const unanswered = questions.filter((q) => !answers[q.id]);
     if (unanswered.length > 0) {
@@ -157,35 +159,41 @@ export default function QuizView({ activityId }: { activityId: string }) {
       return;
     }
 
+    inFlight.current = true;
+    const key = submissionKey.current ?? newRequestId();
+    submissionKey.current = key;
+    saveQuizDraft(studentId, quest.id, { answers, submissionKey: key });
     setSubmitting(true);
     setMessage("");
     setIsError(false);
     try {
       const response = await apiRequest<QuizResult & Record<string, unknown>>("/quests/submit-quiz", {
         method: "POST",
+        headers: { "Idempotency-Key": key },
         body: JSON.stringify({
           activity_id: quest.id,
           answers,
         }),
       });
+      if (!response?.attempt_id) throw new Error("The quiz result could not be read. Submit again to recover it.");
       focusHeadingOnMount.current = true;
       setResult({ ...response, submittedAt: performance.timeOrigin + performance.now() });
       setQuest((current) => current && { ...current, is_completed: current.is_completed || response.is_successful });
-      try {
-        window.sessionStorage.removeItem(quizDraftKey(quest.id));
-      } catch {
-        // ignore
+      if (readQuizDraft(studentId, quest.id, questions).submissionKey === key) {
+        saveQuizDraft(studentId, quest.id, null);
       }
     } catch (error) {
       setIsError(true);
       setMessage(getErrorMessage(error));
     } finally {
+      inFlight.current = false;
       setSubmitting(false);
     }
   }
 
   function handleRetryQuiz() {
     focusHeadingOnMount.current = true;
+    submissionKey.current = undefined;
     setAnswers({});
     setResult(null);
     setShowAttemptReview(false);
@@ -193,13 +201,7 @@ export default function QuizView({ activityId }: { activityId: string }) {
     setIsReviewing(false);
     setMessage("");
     setIsError(false);
-    if (quest) {
-      try {
-        window.sessionStorage.removeItem(quizDraftKey(quest.id));
-      } catch {
-        // ignore
-      }
-    }
+    if (quest) saveQuizDraft(studentId, quest.id, null);
   }
 
   const questions: QuizQuestion[] = quest?.quiz_questions ?? [];

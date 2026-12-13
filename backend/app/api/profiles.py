@@ -22,7 +22,7 @@ from app.services.gamification.badges import student_badge_catalog
 from app.services.gamification.progression import XP_PER_LEVEL, first_try_passes, quest_completion
 from app.services.gamification.sequencer import determine_recommendation
 from app.services.gamification.solve_quality import help_pattern
-from app.services.attempt_visibility import published_student_clause
+from app.services.attempt_visibility import published_student_clause, ranked_practice_attempts
 from app.services.usernames import normalize_username
 from sqlalchemy.exc import IntegrityError
 from app.models.entities import (
@@ -556,10 +556,12 @@ def _student_analytics(db: Session, user: Profile) -> StudentAnalytics:
         )
         for row in attempt_rows
     ]
+    ranked = ranked_practice_attempts(student_filter)
     first_try_rows = (
         db.query(ActivityAttempt, LearningActivity)
+        .join(ranked, ranked.c.attempt_id == ActivityAttempt.id)
         .join(LearningActivity, LearningActivity.id == ActivityAttempt.activity_id)
-        .filter(visible_attempt_filter, ActivityAttempt.attempt_number == 1)
+        .filter(ranked.c.practice_number == 1)
         .order_by(ActivityAttempt.created_at.desc(), ActivityAttempt.id.desc())
         .limit(20)
         .all()
