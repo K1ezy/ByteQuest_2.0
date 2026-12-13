@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useShellProfile } from "@/components/app-shell";
+import { useStudentPractice } from "@/components/student-practice-navigation";
 import { QuestCard } from "@/components/quest-card";
 import { Button, useApi } from "@/components/workspace/ui";
 import { apiRequest, getErrorMessage } from "@/lib/api";
@@ -93,6 +94,7 @@ function ActivityEditor({ dialog, quests, topics, base, close, update }: {
 export function WorkshopActivities() {
   const { workshop, setWorkshop } = useWorkshop();
   const { role } = useShellProfile();
+  const returning = Boolean(useStudentPractice()?.restore);
   const base = `/workshops/${workshop.id}/activities`;
   const { data, error, loading, reload } = useApi<WorkshopQuest[]>(base, true);
   const [dialog, setDialog] = useState<ActivityDialog | null>(null);
@@ -116,12 +118,12 @@ export function WorkshopActivities() {
   const topics = [...groups.keys()].filter((topic) => topic !== null);
 
   useEffect(() => {
-    if (!data || !window.location.hash.startsWith("#quest-")) return;
+    if (returning || !data || !window.location.hash.startsWith("#quest-")) return;
     // The deep-linked card arrives after the Workshop and activity requests complete.
     const card = document.getElementById(window.location.hash.slice(1));
     card?.focus({ preventScroll: true });
     card?.scrollIntoView({ block: "nearest" });
-  }, [data]);
+  }, [data, returning]);
 
   function closeMenu() {
     if (!addMenu.current) return;

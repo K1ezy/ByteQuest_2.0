@@ -273,6 +273,7 @@ def run_code_submission(
         "mode": "official_submit",
         "attempt_id": new_attempt.id,
         "attempt_number": new_attempt.attempt_number,
+        "pass_mark_percent": activity.pass_mark_percent if activity.pass_mark_percent is not None else PRACTICE_PASS_MARK,
         "xp_awarded": xp_earned,
         "new_total_xp": student.xp_points,
         "new_level": student.current_level,

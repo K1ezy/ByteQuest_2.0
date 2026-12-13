@@ -1,17 +1,22 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 
-export function ActivityDateFilter({ from, to, onChange }: {
+export function ActivityDateFilter({ from, to, onChange, restoreOpen }: {
   from: string;
   to: string;
   onChange: (from: string, to: string) => void;
+  restoreOpen?: boolean;
 }) {
   const hintId = useId();
+  const details = useRef<HTMLDetailsElement>(null);
   const [error, setError] = useState("");
+  useLayoutEffect(() => {
+    if (details.current && restoreOpen !== undefined) details.current.open = restoreOpen;
+  }, [restoreOpen]);
 
   return (
-    <details className="activity-date-filter">
+    <details className="activity-date-filter" ref={details}>
       <summary>{from || to ? "Date added · Filtered" : "Date added"}</summary>
       <form className="activity-date-fields" onInput={() => setError("")} onSubmit={(event) => {
         event.preventDefault();

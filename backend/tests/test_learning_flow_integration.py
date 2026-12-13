@@ -2557,9 +2557,11 @@ def test_official_submission_uses_the_challenge_pass_mark(flow, monkeypatch):
     marked_result = _graded_job(client, student, marked_id, "print(input())")
 
     # Two of three equally weighted tests: 66.67%.
+    assert default_result["pass_mark_percent"] == 100
     assert default_result["evaluation"]["is_successful"] is False
     assert default_result["xp_awarded"] == 0
     assert marked_result["evaluation"]["is_successful"] is True
+    assert marked_result["pass_mark_percent"] == 60
     assert marked_result["xp_awarded"] == 40
     with new_session() as db:
         attempt = db.query(ActivityAttempt).filter(ActivityAttempt.activity_id == marked_id).one()

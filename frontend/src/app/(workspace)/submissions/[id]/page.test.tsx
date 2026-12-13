@@ -9,7 +9,8 @@ vi.mock("@monaco-editor/react", () => ({
 }));
 vi.mock("@/lib/api", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api")>();
-  return { ...original, apiRequest: mocks.apiRequest };
+  return { ...original, apiRequest: (path: string, init?: RequestInit) => path === "/pilot/dashboard"
+    ? Promise.resolve({ next_activity: null }) : mocks.apiRequest(path, init) };
 });
 
 import SubmissionStatusPage from "./page";
@@ -234,5 +235,5 @@ it("retries the same saved job and resumes polling from the results page", async
 
   expect(await screen.findByRole("heading", { name: "Challenge passed · 3 of 3 tests passed" })).toBeTruthy();
   expect(mocks.apiRequest).toHaveBeenNthCalledWith(2, "/submission-jobs/job-1/retry", { method: "POST" });
-  expect(mocks.apiRequest).toHaveBeenNthCalledWith(3, "/submission-jobs/job-1");
+  expect(mocks.apiRequest).toHaveBeenNthCalledWith(3, "/submission-jobs/job-1", { signal: expect.any(AbortSignal) });
 });

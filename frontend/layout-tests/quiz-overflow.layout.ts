@@ -50,6 +50,9 @@ test.beforeEach(async ({ page }, info) => {
       return route.fulfill({ json: detail ? [quest, challenge] : [challenge, quest] });
     }
     if (path.endsWith("/workshops")) return route.fulfill({ json: [workshop] });
+    if (path.endsWith("/pilot/dashboard")) return route.fulfill({ json: {
+      next_activity: { id: challenge.id, title: challenge.title, kind: "challenge" },
+    } });
     if (path.endsWith(`/pilot/drafts/${challenge.id}`)) return route.fulfill({ json: null });
     if (path.endsWith(`/pilot/activities/${challenge.id}/hints`)) {
       return route.fulfill({ json: { remaining: 3, reviewed: [], ai_hints: [] } });
@@ -178,7 +181,7 @@ test("reduced motion uses a static solved badge that fits inside the result card
   await expect(badge).toHaveCSS("animation-name", "none");
   await expect(page.locator(".celebration-canvas")).toHaveCount(0);
   await expectContentToFit(page, page.locator(".quiz-step-card"), [
-    ".quiz-step-header", ".solve-celebration-static", ".form-actions > *",
+    ".practice-result-heading", ".solve-celebration-static", ".form-actions > *",
   ]);
   if (info.project.name === "desktop") {
     await page.screenshot({ path: info.outputPath("reduced-motion.png") });
@@ -206,10 +209,14 @@ test("students can reset Quest Map filters, pass a quiz and keep practising", as
 
   await submitPassingQuiz(page, "first-practice-pass", 25);
   const result = page.getByRole("region", { name: /Quiz passed/ });
-  const next = result.getByRole("link", { name: `Next activity: ${challenge.title}` });
+  const next = result.getByRole("link", { name: `Next up: ${challenge.title}` });
+  const back = result.getByRole("link", { name: "Back to Quest Map" });
+  await expect(next).toHaveClass(/button-outline/);
+  await page.keyboard.press("Tab");
+  await expect(back).toBeFocused();
+  await expect(back).toHaveClass(/button-primary/);
   await page.keyboard.press("Tab");
   await expect(next).toBeFocused();
-  await expect(next).toHaveClass(/button-primary/);
   await expect(result.getByText("+25 XP earned.")).toBeVisible();
   await result.getByRole("button", { name: "Retry quiz" }).press("Enter");
   await expect(page.locator("#question-prompt")).toBeFocused();
@@ -271,6 +278,119 @@ test("a student resumes an unfinished quiz and reviews the graded answers", asyn
   await expect(page.getByRole("button", { name: "Review this attempt" })).toBeVisible();
   expect(keys[3]).toMatch(/^[0-9a-f-]{36}$/);
   expect(keys[3]).not.toBe(keys[0]);
+});
+
+test("Quest Map restores filters, preview, scroll and the opening link after a refresh", async ({ page }) => {
+  const filler = Array.from({ length: 9 }, (_, index) => ({ ...quest, id: `earlier-quiz-${index}`,
+    title: `Functions practice ${index + 1}`, next_up: false }));
+  await page.route((url) => url.pathname.endsWith("/api/v1/quests") && !url.searchParams.has("details_for"),
+    (route) => route.fulfill({ json: [...filler, { ...quest, next_up: false }] }));
+  await page.goto("/quests?language=python&category=lessons-review");
+  const search = page.getByRole("searchbox");
+  await search.fill("functions");
+  const status = page.getByRole("combobox", { name: "Completion status" });
+  await status.selectOption("next");
+  await page.getByText("Date added", { exact: true }).click();
+  await page.getByLabel("From", { exact: true }).fill("2026-11-20");
+  await page.getByRole("button", { name: "Apply dates" }).click();
+
+  const card = page.locator(`#quest-${quizId}`);
+  const preview = card.getByRole("button", { name: `Performance preview for ${quest.title}` });
+  await preview.click();
+  await expect(preview).toHaveAttribute("aria-expanded", "true");
+  const launch = card.getByRole("link", { name: /Start quiz/ });
+  await launch.focus();
+  const scroll = await page.evaluate(() => window.scrollY);
+  expect(scroll).toBeGreaterThan(0);
+  await launch.press("Enter");
+  await expect(page.getByRole("heading", { name: quest.title, exact: true, level: 1 })).toBeVisible();
+  await page.reload();
+  await page.getByRole("banner").getByRole("link", { name: "Back to Quest Map" }).press("Enter");
+
+  await expect(page).toHaveURL(/\/quests\?language=python&category=lessons-review$/);
+  await expect(search).toHaveValue("functions");
+  await expect(status).toHaveValue("next");
+  await expect(page.getByLabel("From", { exact: true })).toHaveValue("2026-11-20");
+  await expect(preview).toHaveAttribute("aria-expanded", "true");
+  await expect(launch).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeCloseTo(scroll, -1);
+
+  await launch.press("Enter");
+  await expect(page).toHaveURL(`/quiz/${quizId}`);
+  await page.goBack();
+  await expect(search).toHaveValue("functions");
+  await expect(launch).toBeFocused();
+
+  await page.route("**/profile/me", (route) => route.fulfill({ json: {
+    id: "f0000000-0000-4000-8000-000000000009", role: "student", username: "another-student",
+    pseudonym_id: "another-student", workshop_languages: ["python"], xp_points: 0, current_level: 1,
+  } }));
+  await page.goto(`/quiz/${quizId}`);
+  await expect(page.getByRole("heading", { name: quest.title, level: 1 })).toBeVisible();
+  await expect(page.getByRole("banner").getByRole("link", { name: "Back to Quest Map" })).toHaveAttribute("href", "/quests");
+});
+
+test("official grading follows a student across screens and a reload without moving focus", async ({ page }) => {
+  const jobId = "bfbc662b-3ca4-4cdc-bfe9-fe2108d00991";
+  let finished = false;
+  await page.route("**/submission-jobs", (route) => route.fulfill({ json: { id: jobId, status: "queued", dry_run_only: false } }));
+  await page.route(`**/submission-jobs/${jobId}`, (route) => route.fulfill({ json: {
+    id: jobId, activity_id: challenge.id, dry_run_only: false, status: finished ? "completed" : "running",
+    created_at: new Date().toISOString(), result: finished ? { attempt_number: 1, xp_awarded: 20,
+      pass_mark_percent: 75, evaluation: { score_percentage: 100, is_successful: true, passed_test_cases: 3, total_test_cases: 3 },
+    } : null,
+  } }));
+
+  await page.goto("/quests?category=code-challenge");
+  const start = page.getByRole("link", { name: /Start challenge/ });
+  await start.press("Enter");
+  await page.getByRole("button", { name: "Submit for grading" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Grading in progress" })).toBeVisible();
+  await expect(page.getByRole("banner").getByRole("link", { name: "Grading", exact: true })).toHaveCount(0);
+  await page.getByRole("navigation", { name: "Student navigation" }).getByRole("link", { name: /Quest/ }).press("Enter");
+  const grading = page.getByRole("banner").getByRole("link", { name: "Grading", exact: true });
+  await expect(grading).toBeVisible();
+  await page.reload();
+  await expect(grading).toBeVisible();
+  const progress = page.getByRole("navigation", { name: "Student navigation" }).getByRole("link", { name: "Progress" });
+  await expect(progress).toHaveAttribute("href", "/profile?tab=activity");
+  await progress.focus();
+  finished = true;
+  const ready = page.getByRole("banner").getByRole("link", { name: "Result ready" });
+  await expect(ready).toBeVisible();
+  await expect(progress).toBeFocused();
+  await expect(page.getByRole("banner").getByRole("status")).toHaveText("Coding result ready.");
+  await expectContentToFit(page, page.getByRole("banner"), [".bq-grading-indicator", ".bq-app-utilities"]);
+
+  await ready.press("Enter");
+  await expect(page.getByRole("heading", { name: "Challenge passed · 3 of 3 tests passed" })).toBeVisible();
+  const result = page.getByRole("region", { name: "Submission result" });
+  await expect(result.getByText("Pass mark 75%.")).toBeVisible();
+  const back = result.getByRole("link", { name: "Back to Quest Map" });
+  await expect(back).toHaveClass(/button-primary/);
+  await back.press("Enter");
+  await expect(page).toHaveURL(/\/quests\?category=code-challenge$/);
+  await expect(start).toBeFocused();
+  await expect(ready).toHaveCount(0);
+});
+
+test("expired and closed practice routes offer recovery without a new attempt", async ({ page }) => {
+  await page.route((url) => url.pathname.endsWith("/api/v1/quests") && url.searchParams.has("details_for"), (route) => {
+    const activity = new URL(route.request().url()).searchParams.get("details_for");
+    return activity === challenge.id ? route.fulfill({ status: 401, json: { detail: "Session expired." } })
+      : route.fulfill({ json: [{ ...quest, is_closed: true }] });
+  });
+  await page.goto(`/arena/${challenge.id}`);
+  await expect(page.getByRole("link", { name: "Sign in again" })).toHaveAttribute("href",
+    `/onboarding?mode=signin&redirect=${encodeURIComponent(`/arena/${challenge.id}`)}`);
+  await page.goto(`/quiz/${quizId}`);
+  await expect(page.getByRole("heading", { name: "Quiz closed for submissions" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Submit quiz/ })).toHaveCount(0);
+
+  await page.route("**/submission-jobs/revoked-job", (route) => route.fulfill({ status: 404, json: { detail: "Not found." } }));
+  await page.goto("/submissions/revoked-job");
+  await expect(page.getByRole("heading", { name: "Submission unavailable" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Back to Quest Map" })).toHaveAttribute("href", "/quests");
 });
 
 test("students can recover both types of Arena requests and return to the editor after a failed attempt", async ({ page }) => {

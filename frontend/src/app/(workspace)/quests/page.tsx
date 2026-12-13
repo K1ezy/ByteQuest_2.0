@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "rea
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { apiRequest, getErrorMessage } from "@/lib/api";
 import { useShellProfile } from "@/components/app-shell";
+import { useStudentPractice } from "@/components/student-practice-navigation";
 import { ActivityDateFilter } from "@/components/activity-date-filter";
 import { activityDateMatches } from "@/lib/activity-date";
 import { readLocalDraft, readQuizDraft } from "@/lib/practice-drafts";
@@ -78,6 +79,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const profile = useShellProfile();
+  const practice = useStudentPractice();
   // A student with no Workshop has nothing to list yet (ADR 0001).
   const needsWorkshop = profile.role === "student" && !profile.workshop_languages.length;
   const isStudent = profile.role === "student";
@@ -163,6 +165,22 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     [language, quests]);
   // Interactive selection state (Von Restorff + Direct Manipulation)
   const [selectedQuestId, setSelectedQuestId] = useState<string | null>(null);
+  const savedView = practice?.restore?.questMap;
+  const [appliedView, setAppliedView] = useState<typeof savedView>();
+  if (savedView !== appliedView) {
+    setAppliedView(savedView);
+    if (savedView) {
+      setSearch(savedView.search);
+      setQuestFilter(savedView.status);
+      setDateRange({ from: savedView.from, to: savedView.to });
+      setSelectedQuestId(savedView.selected);
+    }
+  }
+  const saveView = practice?.setQuestMapView;
+  useEffect(() => {
+    saveView?.({ search, status: questFilter, from: dateRange.from, to: dateRange.to, selected: selectedQuestId });
+    return () => saveView?.(undefined);
+  }, [saveView, search, questFilter, dateRange.from, dateRange.to, selectedQuestId]);
 
   // Click outside the quest controls to clear the card selection.
   useEffect(() => {
@@ -214,7 +232,15 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     };
   }, [category, filteredQuests, isStudent]);
   const hasFilters = Boolean(category || language || selectedConcept || search.trim() || questFilter !== "all" || dateRange.from || dateRange.to);
-  if (selectedQuestId && !visibleQuests.some((quest) => quest.id === selectedQuestId)) setSelectedQuestId(null);
+  if (selectedQuestId && !loading && (!isStudent || workshops !== null) &&
+    !visibleQuests.some((quest) => quest.id === selectedQuestId)) setSelectedQuestId(null);
+
+  const captureActivity = practice?.captureActivity;
+  const openActivity = useCallback((quest: Quest) => {
+    const href = questHref(quest);
+    captureActivity?.(href, document.getElementById(`quest-${quest.id}`));
+    router.push(href);
+  }, [captureActivity, router]);
 
   // Keyboard navigation & activation (Enter launches selected card; arrows navigate grid)
   useEffect(() => {
@@ -247,7 +273,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
         const targetQuest = visibleQuests.find((q) => q.id === selectedQuestId);
         if (targetQuest) {
           e.preventDefault();
-          router.push(questHref(targetQuest));
+          openActivity(targetQuest);
         }
         return;
       }
@@ -276,7 +302,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedQuestId, visibleQuests, router, isStudent]);
+  }, [selectedQuestId, visibleQuests, openActivity, isStudent]);
 
   function clearFilters() {
     setQuestFilter("all");
@@ -294,14 +320,14 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
   }
 
   if (needsWorkshop) {
-    return <section className="empty-state quest-filter-empty">
+    return <section className="empty-state quest-filter-empty" data-quest-return-ready>
       <h2>Join a workshop to see its activities</h2>
       <p>Enter the join code your instructor gave you. Its coding challenges and quizzes appear here, in any language.</p>
       <Link className="button button-primary" href="/workshops">Go to Workshops</Link>
     </section>;
   }
   if (isError || (isStudent && workshopError !== null)) {
-    return <section className="panel">
+    return <section className="panel" data-quest-return-ready>
       <p role="alert">{isError ? message : workshopError}</p>
       <button type="button" className="button button-outline" onClick={() => void loadData()}>Retry</button>
     </section>;
@@ -310,7 +336,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
     return <section className="panel" role="status">Loading quest map…</section>;
   }
   if (isStudent && !quests.length) {
-    return <section className="empty-state quest-filter-empty">
+    return <section className="empty-state quest-filter-empty" data-quest-return-ready>
       <h2>No Workshop activities yet</h2>
       <p>When your instructor shares an activity in a Workshop you’ve joined, it appears here once it opens.</p>
       <Link className="button button-primary" href="/workshops">Go to Workshops</Link>
@@ -325,7 +351,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
 
   return (
     <>
-      <div className="quest-toolbar quest-map-toolbar">
+      <div className="quest-toolbar quest-map-toolbar" data-quest-return-ready>
         <div className="quest-browse-controls">
           <div className="quest-refine-controls">
             <label className="quest-search">
@@ -352,7 +378,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
               <option value="completed">Completed</option>
             </select>}
           </div>
-          <ActivityDateFilter from={dateRange.from} to={dateRange.to}
+          <ActivityDateFilter from={dateRange.from} to={dateRange.to} restoreOpen={savedView?.datesOpen}
             onChange={(from, to) => setDateRange({ from, to })} />
         </div>
         <div className="quest-results-summary">
@@ -387,7 +413,7 @@ function PracticeQuestList({ category, language }: { category: PracticeCategory;
             resume={resumable.has(quest.id)}
             selected={quest.id === selectedQuestId}
             onSelect={() => setSelectedQuestId(quest.id)}
-            onOpen={isStudent ? () => router.push(questHref(quest)) : undefined}
+            onOpen={isStudent ? () => openActivity(quest) : undefined}
             preview={isStudent && quest.id === selectedQuestId && (quest.activity_type === "challenge" || quest.activity_type === "quiz") && (
               <ActivityPerformancePreview kind={quest.activity_type} activityId={quest.id} title={quest.title || quest.topic_concept}
                 details={{ number: questNumber(quest), topic: quest.topic_concept, difficulty: quest.difficulty_level,

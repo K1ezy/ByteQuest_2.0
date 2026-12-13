@@ -82,6 +82,9 @@ test("a learner can find a shared quest, open it from its Workshop and return", 
   await expect(page.getByText("✓ Completed before sharing")).toBeVisible();
   await quizCard.getByRole("link", { name: "Start quiz" }).click();
   await expect(page.getByText(quiz.quiz_questions[0].prompt)).toBeVisible();
+  await page.reload();
   await page.getByRole("link", { name: "Back to Workshops" }).click();
+  await expect(page).toHaveURL(`/workshops/${workshopId}/activities#quest-${quizId}`);
   await expect(page.getByRole("heading", { name: quiz.title })).toBeVisible();
+  await expect(quizCard.getByRole("link", { name: "Start quiz" })).toBeFocused();
 });

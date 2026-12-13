@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
-import { apiRequest, getErrorMessage } from "@/lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, apiRequest, getErrorMessage } from "@/lib/api";
 import { celebrationFor } from "@/lib/celebration";
 import type { CodexRecovery, Evaluation } from "@/lib/types";
 import { BadgeUnlockBanner } from "@/components/badge-unlock-banner";
@@ -11,6 +11,8 @@ import { MAX_STARS, STAR_MEANING, SolveStars } from "@/components/solve-stars";
 import { SubmissionComparisonPanel } from "@/components/submission-comparison";
 import { SubmissionFeedback } from "@/components/submission-feedback";
 import { SuccessCelebration } from "@/components/success-celebration";
+import { PracticeResult, PracticeSignInLink, useNextPracticeAction } from "@/components/practice-result";
+import { questMapExit, useStudentPractice } from "@/components/student-practice-navigation";
 import type { UnlockedBadgeDetail } from "@/lib/workspace";
 
 interface Job {
@@ -22,6 +24,7 @@ interface Job {
   created_at: string;
   result: {
     attempt_number?: number;
+    pass_mark_percent?: number;
     xp_awarded?: number;
     new_level?: number;
     level_up?: boolean;
@@ -44,43 +47,63 @@ function nextStarTip(stars: number, hintsBefore: number): string | null {
 
 export default function SubmissionStatusPage() {
   const { id } = useParams<{ id: string }>();
+  const practice = useStudentPractice();
+  const exit = practice?.exit ?? questMapExit;
+  const clearJob = practice?.clearJob;
+  const updateJob = practice?.updateJob;
   const [loadedJob, setJob] = useState<Job | null>(null);
   const job = loadedJob?.id === id ? loadedJob : null;
+  const [errorStatus, setErrorStatus] = useState<number>();
   const [error, setError] = useState("");
   const [retryError, setRetryError] = useState("");
   const [retrying, setRetrying] = useState(false);
   const [pollVersion, setPollVersion] = useState(0);
   const [waitedSeconds, setWaitedSeconds] = useState(0);
   const resultCardRef = useRef<HTMLElement>(null);
+  const focusResultHeading = useCallback((heading: HTMLHeadingElement | null) => {
+    const active = document.activeElement;
+    if (active === document.body || active?.id === "main-content" || active?.id === "submission-status-heading") {
+      heading?.focus({ preventScroll: true });
+    }
+  }, []);
   useEffect(() => {
-    let active = true;
+    const request = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let delay = 1500;
 
     async function refresh() {
       try {
-        const result = await apiRequest<Job>(`/submission-jobs/${id}`);
-        if (!active) return;
+        const result = await apiRequest<Job>(`/submission-jobs/${id}`, { signal: request.signal });
+        if (request.signal.aborted) return;
         setJob(result);
         setWaitedSeconds(Math.floor((Date.now() - Date.parse(result.created_at)) / 1000));
         setError("");
+        setErrorStatus(undefined);
         if (result.status === "queued" || result.status === "running") {
+          if (!result.dry_run_only) updateJob?.({ id: result.id, status: result.status });
           timer = setTimeout(refresh, delay);
           delay = Math.min(8000, Math.round(delay * 1.4));
-        }
+        } else clearJob?.(id);
       } catch (cause) {
-        if (!active) return;
+        if (request.signal.aborted) return;
+        const code = cause instanceof ApiError ? cause.status : undefined;
+        setErrorStatus(code);
         setError(getErrorMessage(cause));
-        timer = setTimeout(refresh, 6000);
+        if (code === 401 || code === 403 || code === 404) {
+          setJob(null);
+          if (code !== 401) clearJob?.(id);
+          return;
+        }
+        timer = setTimeout(refresh, Math.max(6000, (cause instanceof ApiError ? cause.retryAfterSeconds ?? 0 : 0) * 1000));
       }
     }
 
     void refresh();
     return () => {
-      active = false;
+      request.abort();
       clearTimeout(timer);
     };
-  }, [id, pollVersion]);
+  }, [id, pollVersion, clearJob, updateJob]);
 
   async function retryGrading() {
     setRetrying(true);
@@ -88,9 +111,14 @@ export default function SubmissionStatusPage() {
     try {
       const result = await apiRequest<Job>(`/submission-jobs/${id}/retry`, { method: "POST" });
       setJob(result);
+      if (!result.dry_run_only) practice?.trackJob({ id: result.id, status: result.status });
       setPollVersion((version) => version + 1);
     } catch (cause) {
-      setRetryError(getErrorMessage(cause));
+      if (cause instanceof ApiError && cause.status === 401) {
+        setErrorStatus(401);
+        setError(getErrorMessage(cause));
+        setJob(null);
+      } else setRetryError(getErrorMessage(cause));
     } finally {
       setRetrying(false);
     }
@@ -99,6 +127,7 @@ export default function SubmissionStatusPage() {
   const finished = job?.status === "completed" ? job.result : null;
   const sample = Boolean(job?.dry_run_only);
   const passed = Boolean(finished?.evaluation.is_successful);
+  const nextAction = useNextPracticeAction(passed && !sample ? job?.activity_id : undefined, id);
   const isFailed = job?.status === "failed";
   const isQueued = job?.status === "queued";
   const isRunning = job?.status === "running";
@@ -112,10 +141,13 @@ export default function SubmissionStatusPage() {
   const quality = finished?.quality;
   const starTip = quality ? nextStarTip(quality.stars, quality.hints_before) : null;
   const retryLabel = sample ? "Retry sample run" : "Retry grading";
+  const backAction = { label: `Back to ${exit.label}`, href: exit.href, restore: true };
+  const unavailable = errorStatus === 403 || errorStatus === 404;
+  const signIn = errorStatus === 401;
 
   return (
     <div className="page-shell pilot-dashboard">
-      {error && (
+      {error && !signIn && !unavailable && (
         <p className="notice error mb-4" role="alert">
           Connection lost. Checking status again shortly. {error}
         </p>
@@ -124,8 +156,43 @@ export default function SubmissionStatusPage() {
         {job ? isRunning ? (sample ? "Running sample cases." : "Running tests.") : heading : ""}
       </p>
 
-      <section ref={resultCardRef} className="pilot-card practice-outcome" aria-label="Submission result">
-        <h1>{heading}</h1>
+      {signIn || unavailable ? <section className="pilot-card">
+        <h1 tabIndex={-1} ref={focusResultHeading}>{signIn ? "Sign in to view your submission" : "Submission unavailable"}</h1>
+        <p>{signIn ? "Sign in again to return to this submission." : "This submission could not be opened for your account."}</p>
+        {signIn ? <PracticeSignInLink path={`/submissions/${id}`} /> :
+          <Link className="button button-primary" href={exit.href} scroll={false}>{backAction.label}</Link>}
+      </section> : job && finished && !sample ? <PracticeResult cardRef={resultCardRef} className="pilot-card" label="Submission result"
+        id="coding-result-heading" level="h1" heading={heading} headingRef={focusResultHeading}
+        score={finished.evaluation.score_percentage} passMark={finished.pass_mark_percent} xp={xp} passed={passed}
+        attempt={finished.attempt_number} primary={passed ? backAction : { label: "Return to editor", href: `/arena/${job.activity_id}` }}
+        secondary={passed ? [...(nextAction ? [nextAction] : []), { label: "Return to editor", href: `/arena/${job.activity_id}` }] : [backAction]}
+        celebration={<SuccessCelebration celebrationKey={`job:${job.id}`}
+          {...celebrationFor({ ...finished, is_successful: passed })} originRef={resultCardRef} />}>
+        <div className="space-y-3 practice-result-feedback">
+          {passed ? <>
+            {quality && <div className="solve-result">
+              <div className="solve-result-stars">
+                <SolveStars stars={quality.stars} />
+                <strong>{STAR_MEANING[quality.stars]}</strong>
+                <span className={`solve-chip${quality.self_solved ? " is-self" : ""}`}>
+                  {quality.self_solved ? "Self-solved: no hints used"
+                    : `${quality.hints_before} ${quality.hints_before === 1 ? "hint" : "hints"} used before passing`}
+                </span>
+              </div>
+              {starTip && <p className="solve-result-tip">{starTip}</p>}
+            </div>}
+            {finished.level_up && finished.new_level ?
+              <p className="reward-news is-level">Level up! You reached Level {finished.new_level}.</p> : null}
+            <BadgeUnlockBanner names={finished.new_badges_unlocked} details={finished.new_badge_details} bonusXp={finished.badge_xp_awarded} />
+            {finished.codex_recoveries?.map(({ category, label }) => (
+              <p key={category} className="reward-news is-codex">Codex: you recovered from a {label} error</p>
+            ))}
+          </> : <SubmissionFeedback evaluation={finished.evaluation} />}
+          <SubmissionComparisonPanel key={job.id} jobId={job.id} />
+          <p className="ws-row-meta submission-reference">Support reference: <code>{job.id}</code></p>
+        </div>
+      </PracticeResult> : <section className="pilot-card practice-outcome" aria-label="Submission result">
+        <h1 id="submission-status-heading" tabIndex={-1}>{heading}</h1>
         {job && (
           <>
             {isQueued && (
@@ -148,60 +215,7 @@ export default function SubmissionStatusPage() {
               </>
             )}
 
-            {finished && (
-              <div className="space-y-3">
-                {sample ? (
-                  <p>Practice run. No attempt recorded.</p>
-                ) : (
-                  <>
-                    <p className="practice-result-detail">
-                      {Number.isFinite(finished.evaluation.score_percentage) && <>Score <strong>{finished.evaluation.score_percentage}%</strong>. </>}
-                      {finished.attempt_number !== undefined && <>Attempt {finished.attempt_number}. </>}
-                      {xp > 0 ? <strong className="practice-xp">+{xp} XP earned.</strong>
-                        : passed ? "You already earned the completion XP." : null}
-                    </p>
-                    {passed ? (
-                      <>
-                        <SuccessCelebration
-                          celebrationKey={`job:${job.id}`}
-                          {...celebrationFor({ ...finished, is_successful: passed })}
-                          originRef={resultCardRef}
-                        />
-                        {quality && (
-                          <div className="solve-result">
-                            <div className="solve-result-stars">
-                              <SolveStars stars={quality.stars} />
-                              <strong>{STAR_MEANING[quality.stars]}</strong>
-                              <span className={`solve-chip${quality.self_solved ? " is-self" : ""}`}>
-                                {quality.self_solved
-                                  ? "Self-solved: no hints used"
-                                  : `${quality.hints_before} ${quality.hints_before === 1 ? "hint" : "hints"} used before passing`}
-                              </span>
-                            </div>
-                            {starTip && <p className="solve-result-tip">{starTip}</p>}
-                          </div>
-                        )}
-                        {finished.level_up && finished.new_level ? (
-                          <p className="reward-news is-level">Level up! You reached Level {finished.new_level}.</p>
-                        ) : null}
-                        <BadgeUnlockBanner
-                          names={finished.new_badges_unlocked}
-                          details={finished.new_badge_details}
-                          bonusXp={finished.badge_xp_awarded}
-                        />
-                        {finished.codex_recoveries?.map(({ category, label }) => (
-                          <p key={category} className="reward-news is-codex">
-                            Codex: you recovered from a {label} error
-                          </p>
-                        ))}
-                      </>
-                    ) : (
-                      <SubmissionFeedback evaluation={finished.evaluation} />
-                    )}
-                  </>
-                )}
-              </div>
-            )}
+            {finished && <p>Practice run. No attempt recorded.</p>}
 
             <div className="pilot-actions practice-result-actions">
               {isFailed && (
@@ -209,22 +223,16 @@ export default function SubmissionStatusPage() {
                   {retrying ? "Requesting retry…" : retryLabel}
                 </button>
               )}
-              {passed && !sample && (
-                <Link className="button button-primary" href="/quests">Back to Quest Map</Link>
-              )}
-              <Link className={isFailed || (passed && !sample) ? "button button-outline" : "button button-primary"}
+              <Link className={isFailed ? "button button-outline" : "button button-primary"}
                 href={`/arena/${job.activity_id}`}>
                 Return to editor
               </Link>
-              {(!passed || sample) && (
-                <Link className="button button-outline" href="/quests">Back to Quest Map</Link>
-              )}
+              <Link className="button button-outline" href={exit.href} scroll={false}>{backAction.label}</Link>
             </div>
-            {finished && !sample && <SubmissionComparisonPanel key={job.id} jobId={job.id} />}
             <p className="ws-row-meta submission-reference">Support reference: <code>{job.id}</code></p>
           </>
         )}
-      </section>
+      </section>}
     </div>
   );
 }

@@ -579,7 +579,7 @@ h1, h2, h3, p { margin-top: 0; }
   padding-bottom: 14px;
   border-bottom: 1px solid var(--line);
 }
-.quiz-outcome-heading h2 {
+.quiz-step-card .practice-result-heading h2 {
   min-inline-size: 0;
   margin: 0;
 }
@@ -3895,7 +3895,10 @@ html[data-contrast="high"] .ws-row-meta { color: #252337; }
 .ws-row-meta code { font-size: 11.5px; }
 .submission-reference { margin-top: 12px; overflow-wrap: anywhere; }
 .practice-outcome { min-inline-size: 0; overflow-wrap: anywhere; }
-.practice-outcome > h1 { margin-block-start: 0; }
+.practice-outcome > h1, .practice-result-heading > :is(h1, h2) { margin-block-start: 0; }
+.practice-result-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem; }
+.practice-result-heading > :is(h1, h2) { min-inline-size: 0; overflow-wrap: anywhere; }
+.practice-result-feedback { margin-block-start: 1rem; }
 .practice-result-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
 .practice-xp { color: var(--green-dark); }
 .submission-feedback {
@@ -4429,6 +4432,7 @@ html[data-contrast="high"] .ws-row-meta { color: #252337; }
 .bq-app-brand { color: var(--purple-dark); font: 700 1.2rem var(--font-body); }
 .bq-app-location { color: var(--ink); font-weight: 650; }
 .bq-app-utilities { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin-inline-start: auto; }
+.bq-grading-indicator { display: inline-flex; align-items: center; justify-content: center; min-block-size: 44px; max-inline-size: 100%; padding-inline: .65rem; border-radius: .75rem; background: var(--purple-soft); color: var(--purple-dark); font-weight: 650; text-align: center; overflow-wrap: anywhere; }
 .bq-app-columns { display: grid; grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr); }
 .bq-app-content { min-width: 0; padding: clamp(.75rem, 3vw, 2rem); }
 .bq-focus-shell .bq-app-columns { grid-template-columns: minmax(0, 1fr); }
@@ -5131,6 +5135,8 @@ html { scroll-padding-top: 5rem; }
   .bq-has-tabbar .bq-app-location { display: none; } /* each page shows its own title; the rail shows where you are */
   .bq-app-context { display: none; }                  /* track and role move into the account sheet */
   .bq-app-utilities { flex-wrap: nowrap; gap: .25rem; margin-inline-start: auto; }
+  .bq-app-topbar:has(.bq-grading-indicator) { flex-wrap: wrap; }
+  .bq-app-utilities:has(.bq-grading-indicator) { flex-wrap: wrap; max-inline-size: 100%; }
   .bq-app-utilities .bq-chat-action { width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0; border-radius: 999px; }
   .bq-account-trigger { padding: 4px; border-color: transparent; background: transparent; }
   .bq-account-trigger-label, .bq-account-chevron { display: none; }

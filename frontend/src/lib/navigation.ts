@@ -2,6 +2,7 @@ import type { InstructorIconName } from "@/components/instructor/course-ui";
 import type { Profile } from "@/lib/types";
 
 export const studentExamsHref = "/quests?category=exams";
+export const STUDENT_PROGRESS_HREF = "/profile?tab=activity";
 
 export const roleLabels = { student: "Student", instructor: "Instructor", admin: "Administrator" };
 
@@ -40,7 +41,7 @@ const instructorLabel = (href: string) => instructorLinks.find(([, path]) => pat
 export const primaryNavigation: Record<Profile["role"], readonly (readonly [string, string, string])[]> = {
   student: [
     ["/dashboard", "Dashboard", "Home"], ["/quests", "Quest Map", "Quests"],
-    ["/workshops", "Workshops", "Workshops"],
+    ["/workshops", "Workshops", "Workshops"], [STUDENT_PROGRESS_HREF, "Progress", "Progress"],
   ],
   // Four tabs leave room for More, which opens the full instructor menu.
   instructor: ["/instructor", "/instructor/activities", "/instructor/predictions", "/instructor/performance"]
@@ -80,6 +81,12 @@ export function internalPath(value: string | null): URL | null {
     if (url.origin === "https://bytequest.invalid" && !/%(?:2f|5c)/i.test(url.pathname)) return url;
   } catch { /* Invalid URL. */ }
   return null;
+}
+
+export function signInReturnHref(value: string): string {
+  const url = internalPath(value);
+  return url ? "/onboarding?mode=signin&redirect=" + encodeURIComponent(url.pathname + url.search + url.hash)
+    : "/onboarding?mode=signin";
 }
 
 export function authReturnTo(profile: Profile, value: string | null): string | null {

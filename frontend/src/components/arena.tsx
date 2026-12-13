@@ -6,6 +6,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useShellProfile } from "@/components/app-shell";
+import { PracticeSignInLink } from "@/components/practice-result";
+import { questMapExit, useStudentPractice } from "@/components/student-practice-navigation";
 import { ConfirmDialog, StatusChip } from "@/components/workspace/ui";
 import { ARENA_RESULTS_HREF, ArenaSectionNavigation, focusArenaSection } from "@/components/arena-section-navigation";
 import { ApiError, apiRequest, getErrorMessage } from "@/lib/api";
@@ -138,6 +140,8 @@ function OutputBlock({ label, text, empty, tone }: { label: string; text?: strin
 }
 
 export default function Arena({ activityId }: { activityId: string }) {
+  const practice = useStudentPractice();
+  const exit = practice?.exit ?? questMapExit;
   const touchEditor = useSyncExternalStore(subscribeToTouchEditor, usesTouchEditor, () => false);
   const router = useRouter();
   const [quest, setQuest] = useState<Quest | null>(null);
@@ -179,6 +183,12 @@ export default function Arena({ activityId }: { activityId: string }) {
   const [activeCaseIndex, setActiveCaseIndex] = useState(0);
   const [copyState, setCopyState] = useState<"" | "copied" | "failed">("");
   const [confirmReset, setConfirmReset] = useState(false);
+
+  const handleSessionExpiry = useCallback((error: unknown) => {
+    if (!(error instanceof ApiError) || error.status !== 401) return false;
+    setNeedsSignIn(true);
+    return true;
+  }, []);
 
   const questId = quest?.id;
   const sampleKey = userId && `bytequest:sample-job:${userId}:${activityId}`;
@@ -237,6 +247,10 @@ export default function Arena({ activityId }: { activityId: string }) {
         showSampleResult(job.result, run.sourceCode);
       } catch (error) {
         if (controller.signal.aborted) return;
+        if (handleSessionExpiry(error)) {
+          setSampleStatus("Sign in again to check your saved sample run.");
+          return;
+        }
         if (error instanceof ApiError && (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500)) {
           setSampleStatus("Connection interrupted. Checking this sample run again soon.");
           timer = setTimeout(checkStatus, Math.max(6000, (error.retryAfterSeconds ?? 0) * 1000));
@@ -257,7 +271,7 @@ export default function Arena({ activityId }: { activityId: string }) {
       stop();
       window.removeEventListener("bytequest:auth-cleared", stop);
     };
-  }, [activityId, pendingSample, showSampleResult]);
+  }, [activityId, pendingSample, showSampleResult, handleSessionExpiry]);
 
   const flushDraftToServer = useCallback(
     async (nextCode: string) => {
@@ -280,13 +294,13 @@ export default function Arena({ activityId }: { activityId: string }) {
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
         return true;
-      } catch {
+      } catch (error) {
         setSyncState("saved-local");
-        setDraftStatus("Saved on this device · retrying sync");
+        setDraftStatus(handleSessionExpiry(error) ? "Saved on this device · sign in to sync" : "Saved on this device · retrying sync");
         return false;
       }
     },
-    [userId, questId]
+    [userId, questId, handleSessionExpiry]
   );
 
   useEffect(() => () => {
@@ -346,7 +360,11 @@ export default function Arena({ activityId }: { activityId: string }) {
           if (!active) return;
           setHintStatus(value);
           if (value.reviewed.some((hint) => hint.body) || value.ai_hints.length) setHintsOpen(true);
-        }).catch((error) => { if (active) setHintError(getErrorMessage(error)); });
+        }).catch((error) => {
+          if (!active) return;
+          handleSessionExpiry(error);
+          setHintError(getErrorMessage(error));
+        });
 
         const defaultCode = target.starter_code || starterCode(target.language);
         setStarter(defaultCode);
@@ -363,7 +381,9 @@ export default function Arena({ activityId }: { activityId: string }) {
             catch { /* Storage may be blocked. */ }
           }
           restoredCode = cachedLocal ?? serverCode;
-        } catch {
+        } catch (error) {
+          if (!active) return;
+          handleSessionExpiry(error);
           const cachedLocal = readLocalDraft(userId, target.id);
           restoredCode = cachedLocal ?? defaultCode;
           latestCodeRef.current = restoredCode;
@@ -385,7 +405,7 @@ export default function Arena({ activityId }: { activityId: string }) {
         setDraftLoaded(true);
       } catch (error) {
         if (active) {
-          setNeedsSignIn(error instanceof ApiError && error.status === 401);
+          handleSessionExpiry(error);
           setMessage(getErrorMessage(error));
         }
       }
@@ -393,10 +413,10 @@ export default function Arena({ activityId }: { activityId: string }) {
     }
     void load();
     return () => { active = false; };
-  }, [activityId, role, userId]);
+  }, [activityId, role, userId, handleSessionExpiry]);
 
   useEffect(() => {
-    if (!questId || !draftLoaded) return;
+    if (!questId || !draftLoaded || needsSignIn) return;
     latestCodeRef.current = code;
     const timer = window.setTimeout(() => {
       if (savingRef.current) return;
@@ -420,7 +440,7 @@ export default function Arena({ activityId }: { activityId: string }) {
       })();
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [code, draftLoaded, questId, flushDraftToServer, retryTick]);
+  }, [code, draftLoaded, questId, flushDraftToServer, retryTick, needsSignIn]);
 
   function workedSeconds(): number {
     const openSegment = segmentStartRef.current === null ? 0 : Date.now() - segmentStartRef.current;
@@ -482,6 +502,7 @@ export default function Arena({ activityId }: { activityId: string }) {
       if (request.signal.aborted) return;
       if (!dryRun) {
         removeStoredRun(pendingKey);
+        if (!accepted.dry_run_only) practice?.trackJob({ id: accepted.id, status: accepted.status }, `/arena/${quest.id}`);
         router.push(`/submissions/${accepted.id}`);
         return;
       }
@@ -499,6 +520,7 @@ export default function Arena({ activityId }: { activityId: string }) {
       removeStoredRun(pendingKey);
     } catch (error) {
       if (request.signal.aborted) return;
+      handleSessionExpiry(error);
       const reason = getErrorMessage(error);
       setRunError({ kind: dryRun ? "sample" : "submission", message: reason });
       setAnnouncement(`${dryRun ? "Sample run" : "Submission"} failed: ${reason}`);
@@ -534,10 +556,12 @@ export default function Arena({ activityId }: { activityId: string }) {
         setHintStatus(await apiRequest<HintStatus>(`/pilot/activities/${quest.id}/hints`));
         setHintError("");
       } catch (err) {
+        handleSessionExpiry(err);
         setHintStatus(null);
         setHintError(getErrorMessage(err));
       }
     } catch (err) {
+      handleSessionExpiry(err);
       setAiError(getErrorMessage(err));
       if (err instanceof ApiError && err.code === "exam_in_progress") {
         setHintStatus(null);
@@ -555,6 +579,7 @@ export default function Arena({ activityId }: { activityId: string }) {
     try {
       setHintStatus(await apiRequest<HintStatus>(`/pilot/activities/${quest.id}/hints`));
     } catch (error) {
+      handleSessionExpiry(error);
       setHintError(getErrorMessage(error));
     } finally {
       setHintBusy(false);
@@ -575,7 +600,7 @@ export default function Arena({ activityId }: { activityId: string }) {
       setAnnouncement(`Hint revealed. ${next.remaining} hint ${next.remaining === 1 ? "use" : "uses"} left.`);
     } catch (cause) {
       setHintError(getErrorMessage(cause));
-      if (cause instanceof ApiError && cause.code === "exam_in_progress") setHintStatus(null);
+      if (handleSessionExpiry(cause) || (cause instanceof ApiError && cause.code === "exam_in_progress")) setHintStatus(null);
       else void apiRequest<HintStatus>(`/pilot/activities/${quest.id}/hints`).then(setHintStatus).catch(() => {});
     } finally {
       setHintBusy(false);
@@ -627,9 +652,8 @@ export default function Arena({ activityId }: { activityId: string }) {
         ) : (
           <section className="panel">
             <p className="notice error" role="alert">{message || "This challenge could not be opened."}</p>
-            <Link className="button button-primary" href={needsSignIn ? "/onboarding" : "/quests"} style={{ marginTop: 16 }}>
-              {needsSignIn ? "Sign in" : "Back to quest map"}
-            </Link>
+            {needsSignIn ? <PracticeSignInLink path={`/arena/${activityId}`} /> :
+              <Link className="button button-primary" href={exit.href} scroll={false}>Back to {exit.label}</Link>}
           </section>
         )}
       </div>
@@ -649,6 +673,10 @@ export default function Arena({ activityId }: { activityId: string }) {
 
   return (
     <div className="page-shell arena-page">
+      {needsSignIn && <div className="notice error" role="alert">
+        <p>Your session has expired. Sign in again to continue with your saved code.</p>
+        <PracticeSignInLink path={`/arena/${activityId}`} />
+      </div>}
       <p className="arena-sr-only" role="status" aria-live="polite">{busy === "run" ? sampleStatus : announcement}</p>
       <p className="arena-sr-only" role="status" aria-live="polite">
         {syncState === "saved-local"

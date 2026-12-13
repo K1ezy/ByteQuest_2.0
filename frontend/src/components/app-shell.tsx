@@ -7,7 +7,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { apiRequest, ApiError, getErrorMessage } from "@/lib/api";
 import { getSupabase } from "@/lib/supabase";
 import { subscribeToProfileUpdates } from "@/lib/profile-events";
-import { belongsTo, canOpenPath, pageLabel, primaryNavigation, questRedirect, roleLabels, studentExamsHref, usesInstructorCourseShell, withCourse } from "@/lib/navigation";
+import { belongsTo, canOpenPath, pageLabel, primaryNavigation, questRedirect, roleLabels, signInReturnHref, studentExamsHref, STUDENT_PROGRESS_HREF, usesInstructorCourseShell, withCourse } from "@/lib/navigation";
 import type { Profile } from "@/lib/types";
 import { destinationFor } from "@/components/home-redirect";
 import { AccountMenu } from "@/components/account-menu";
@@ -15,6 +15,8 @@ import { ChatShell } from "@/components/chat/chat-shell";
 import { LegacyQuestRedirect } from "@/components/legacy-quest-redirect";
 import { AppNavIcon } from "@/components/workspace/app-nav-icon";
 import { DockableNavigation } from "@/components/workspace/dockable-navigation";
+import { questMapExit, StudentPracticeFocus, StudentPracticeNavigation, useStudentPractice } from "@/components/student-practice-navigation";
+import { StudentGradingIndicator } from "@/components/student-grading-indicator";
 
 const ProfileContext = createContext<Profile | null>(null);
 
@@ -61,11 +63,11 @@ export function AuthenticatedLayout({ children }: { children: ReactNode }) {
   }, [invalidateRefresh, refresh]);
 
   const requestedPath = pathname + (params.size ? "?" + params.toString() : "");
-  const signInHref = "/onboarding?mode=signin&redirect=" + encodeURIComponent(requestedPath);
+  const signInHref = signInReturnHref(requestedPath);
   const shouldRedirect = Boolean(state?.redirect);
   useEffect(() => {
-    if (shouldRedirect) router.replace(signInHref);
-  }, [router, shouldRedirect, signInHref]);
+    if (shouldRedirect) router.replace(signInReturnHref(requestedPath + window.location.hash));
+  }, [router, shouldRedirect, requestedPath]);
 
   if (!state) return <main id="main-content" className="page-shell" role="status">Loading workspace…</main>;
   if (!state.profile) return <main id="main-content" className="page-shell">
@@ -74,7 +76,11 @@ export function AuthenticatedLayout({ children }: { children: ReactNode }) {
       {state.message && <p role="alert">{state.message}</p>}
       {state.message
         ? <button className="button button-primary" type="button" onClick={() => void refresh()}>Retry</button>
-        : <Link className="button button-primary" href={signInHref}>Sign in</Link>}
+        : <Link className="button button-primary" href={signInHref} onClick={(event) => {
+          if (!window.location.hash || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          router.push(signInReturnHref(requestedPath + window.location.hash));
+        }}>Sign in</Link>}
     </section>
   </main>;
   const profile = state.profile;
@@ -98,8 +104,8 @@ export function AuthenticatedLayout({ children }: { children: ReactNode }) {
  * whenever part of the new page is already on screen, so phones used to land halfway
  * down the next page. Back and forward keep the browser's restored position.
  */
-function useScrollResetOnRouteChange(pathname: string) {
-  const firstRun = useRef(true);
+function useScrollResetOnRouteChange(pathname: string, restoring: boolean) {
+  const previousPath = useRef(pathname);
   const historyStep = useRef(false);
   useEffect(() => {
     const onPopState = () => { historyStep.current = true; };
@@ -107,40 +113,41 @@ function useScrollResetOnRouteChange(pathname: string) {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
   useEffect(() => {
-    if (firstRun.current) { firstRun.current = false; return; }
+    if (previousPath.current === pathname) return;
+    previousPath.current = pathname;
     if (historyStep.current) { historyStep.current = false; return; }
-    if (window.location.hash) return;
+    if (restoring || window.location.hash) return;
     window.scrollTo({ top: 0, left: 0, behavior: "instant" });
-  }, [pathname]);
+  }, [pathname, restoring]);
 }
 
-function isActiveDestination(pathname: string, href: string, index: number) {
+function isActiveDestination(pathname: string, href: string, index: number, tab: string | null) {
+  if (href === STUDENT_PROGRESS_HREF) return (pathname === "/profile" && tab !== "account") || belongsTo(pathname, "/reviews");
   return (index === 0 ? pathname === href : belongsTo(pathname, href))
     || (href === "/instructor/activities" && ["/instructor/materials", "/instructor/review", "/instructor/preview"].some((section) => belongsTo(pathname, section)))
     || (href === "/instructor/performance" && belongsTo(pathname, "/instructor/ml"))
     || (href === "/admin" && ["/admin/configuration", "/admin/monitoring"].some((section) => belongsTo(pathname, section)))
     || (href === "/admin/activities" && belongsTo(pathname, "/admin/materials"))
-    || (href === "/profile" && belongsTo(pathname, "/reviews"))
     || (href === "/quests" && ["/arena", "/quiz", "/submissions"].some((section) => belongsTo(pathname, section)));
 }
 
 export function AppShell({ profile, children }: { profile: Profile; children: ReactNode }) {
+  const content = <WorkspaceShell profile={profile}>{children}</WorkspaceShell>;
+  return profile.role === "student" ? <StudentPracticeNavigation key={profile.id} ownerId={profile.id}>{content}</StudentPracticeNavigation> : content;
+}
+
+function WorkspaceShell({ profile, children }: { profile: Profile; children: ReactNode }) {
   const pathname = usePathname();
   const params = useSearchParams();
+  const practice = useStudentPractice();
   const hasInstructorShell = profile.role === "instructor" && (usesInstructorCourseShell(pathname) || belongsTo(pathname, "/workshops"));
   const title = hasInstructorShell && pathname === "/instructor" ? "Dashboard" : pageLabel(pathname);
   const titleKey = pathname + "?" + params.toString();
   const focusExit = profile.role === "student" && /^\/(arena|quiz|exams)\/[^/]+$/.exec(pathname);
   const currentCourse = params.get("course");
-  // A challenge or quiz returns to the page it was opened from (with its filters);
-  // submission status belongs to the attempt, so it never becomes the origin.
-  // shortcut: a reload on a focus page falls back to Quest Map; persist per tab if that matters.
-  const [origin, setOrigin] = useState("/quests");
-  const here = pathname + (params.size ? "?" + params.toString() : "");
-  if (profile.role === "student" && !focusExit && !belongsTo(pathname, "/submissions") && origin !== here) setOrigin(here);
   const exit = focusExit && focusExit[1] === "exams" ? { href: studentExamsHref, label: "Exams" }
-    : { href: origin, label: pageLabel(origin.split(/[?#]/)[0]) };
-  useScrollResetOnRouteChange(pathname);
+    : practice?.exit ?? questMapExit;
+  useScrollResetOnRouteChange(pathname, Boolean(practice?.restore));
   useEffect(() => {
     document.title = title + " · ByteQuest";
   }, [title]);
@@ -152,7 +159,7 @@ export function AppShell({ profile, children }: { profile: Profile; children: Re
     ? [...primaryNavigation.instructor, ["/workshops", "Workshops", "Workshops"] as const]
     : primaryNavigation[profile.role];
   const primaryLinks = destinations.map(([href, label, shortLabel], index) =>
-    <Link key={href} href={courseHref(href)} aria-current={isActiveDestination(pathname, href, index) ? "page" : undefined}>
+    <Link key={href} href={courseHref(href)} aria-current={isActiveDestination(pathname, href, index, params.get("tab")) ? "page" : undefined}>
       <AppNavIcon href={href} />
       <span className="bq-nav-label">{label}</span>
       <span className="bq-nav-short">{shortLabel}</span>
@@ -163,10 +170,10 @@ export function AppShell({ profile, children }: { profile: Profile; children: Re
      links as a rail on the left or right edge, whichever the user chose, so every main
      page is one tap away. Focus pages (a challenge, quiz or exam) hide the navigation
      and offer one way back. */
-  return <div className={focusExit ? "bq-app-shell bq-focus-shell" : "bq-app-shell bq-has-tabbar"}>
+  return <div className={focusExit ? "bq-app-shell bq-focus-shell" : "bq-app-shell bq-has-tabbar"} onClickCapture={practice?.captureLink}>
     <header className="bq-app-topbar">
       {focusExit ? <>
-        <Link className="button button-outline bq-back-link" href={exit.href} aria-label={"Back to " + exit.label}>
+        <Link className="button button-outline bq-back-link" href={exit.href} scroll={false} aria-label={"Back to " + exit.label}>
           <span aria-hidden="true">←</span> <span className="bq-back-prefix">Back to </span>{exit.label}
         </Link>
         <span className="bq-app-location">{title}</span>
@@ -175,6 +182,7 @@ export function AppShell({ profile, children }: { profile: Profile; children: Re
         <span className="bq-app-location">{title}</span>
       </>}
       <div className="bq-app-utilities">
+        {practice && <StudentGradingIndicator />}
         {profile.role === "student" && profile.workshop_languages.length > 0 && <span className="tag bq-app-context">{languageList(profile.workshop_languages)}</span>}
         <span className="tag bq-app-context">{roleLabels[profile.role]}</span>
         <ChatShell />
@@ -186,6 +194,7 @@ export function AppShell({ profile, children }: { profile: Profile; children: Re
         <nav id="app-navigation" className="bq-app-nav" aria-label={roleLabels[profile.role] + " navigation"}>{primaryLinks}</nav>
       </DockableNavigation>}
       <main id="main-content" className="bq-app-content" tabIndex={-1}>{children}</main>
+      {practice && <StudentPracticeFocus />}
     </div>
     <span className="bq-route-status" aria-live="polite" aria-atomic="true">{title}</span>
   </div>;

@@ -72,6 +72,8 @@ it("celebrates a first quiz pass using the attempt ID from the result", async ()
   }]).mockResolvedValueOnce({
     attempt_id: "first-pass", score_percentage: 100, is_successful: true, xp_awarded: 25,
     correct_answers: 1, total_questions: 1,
+  }).mockResolvedValueOnce({
+    next_activity: { id: "next", title: "A follow-up challenge", kind: "challenge" },
   });
   render(<AccessibilityProvider><QuizView activityId="quiz" /></AccessibilityProvider>);
   fireEvent.click(await screen.findByRole("radio", { name: /A.*4/ }));
@@ -79,9 +81,10 @@ it("celebrates a first quiz pass using the attempt ID from the result", async ()
   const review = screen.getByRole("region", { name: /review before submitting/i });
   fireEvent.click(within(review).getByRole("button", { name: /submit/i }));
   expect(await screen.findByText("✓ Solved!")).toBeTruthy();
-  const next = screen.getByRole("link", { name: "Next activity: A follow-up challenge" });
+  const next = await screen.findByRole("link", { name: "Next up: A follow-up challenge" });
   expect(next.getAttribute("href")).toBe("/arena/next");
-  expect(next.classList).toContain("button-primary");
+  expect(next.classList).toContain("button-outline");
+  expect(screen.getByRole("link", { name: "Back to Quest Map" }).classList).toContain("button-primary");
   expect(screen.getByRole("button", { name: "Retry quiz" }).classList).toContain("button-outline");
   expect(sessionStorage.getItem("bytequest:celebrated:quiz:first-pass")).toBe("1");
 });

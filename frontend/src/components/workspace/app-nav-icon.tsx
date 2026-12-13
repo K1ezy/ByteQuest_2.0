@@ -7,6 +7,7 @@ const icons: Record<string, ReactNode> = {
   "/quests": <><path d="M9 4 3 6.5V20l6-2.5 6 2.5 6-2.5V4l-6 2.5L9 4Z" /><path d="M9 4v13.5M15 6.5V20" /></>,
   "/workshops": <><circle cx="9" cy="8" r="3" /><path d="M3.5 20c.4-3.2 2.6-5 5.5-5s5.1 1.8 5.5 5" /><path d="M16 5.2a3 3 0 0 1 0 5.6M17.5 15.2c1.8.6 2.8 2.2 3 4.8" /></>,
   "/profile": <><circle cx="12" cy="8" r="3.5" /><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6" /></>,
+  "/profile?tab=activity": <><path d="M4 19h16M7 15v-3m5 3V8m5 7V5" /></>,
   "/instructor": <><path d="m3 9 9-4 9 4-9 4-9-4Z" /><path d="M7 11.5V16c0 1.7 2.2 3 5 3s5-1.3 5-3v-4.5M21 9v5" /></>,
   "/instructor/activities": <><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z" /></>,
   "/instructor/performance": <><path d="M4 19h16" /><path d="m6 16 4-5 3 2 5-7" /><path d="M15 6h3v3" /></>,

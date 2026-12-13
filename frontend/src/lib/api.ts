@@ -59,9 +59,14 @@ async function authenticatedResponse(path: string, init: RequestInit): Promise<R
   // Imported on demand: a static import pulls @supabase/supabase-js into every route's shared bundle.
   const { getSupabase } = await import("@/lib/supabase");
   const { data, error } = await getSupabase().auth.getSession();
-  if (error) throw new Error(error.message);
+  if (error) {
+    if (error.name === "AuthSessionMissingError" || error.status === 401 || error.code === "refresh_token_not_found") {
+      throw new ApiError("Your session has expired. Sign in again to continue.", 401, "authentication_required");
+    }
+    throw new Error(error.message);
+  }
   const token = data.session?.access_token;
-  if (!token) throw new Error("Your session has expired. Sign in again to continue.");
+  if (!token) throw new ApiError("Your session has expired. Sign in again to continue.", 401, "authentication_required");
 
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);

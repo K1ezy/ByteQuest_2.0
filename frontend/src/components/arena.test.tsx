@@ -90,6 +90,29 @@ it("resumes the original sample run after a lost connection and a reload", async
   expect(submitted).toBe(1);
 });
 
+it("keeps unsynced code and offers sign-in back to the same challenge when draft sync expires", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  vi.mocked(apiRequest).mockImplementation(async (path, init) => {
+    if (path === "/quests?details_for=challenge") return [{
+      id: "challenge", title: "Count readings", activity_type: "challenge", language: "python", starter_code: "print(0)",
+    }];
+    if (path === "/pilot/drafts/challenge") {
+      if (init?.method === "PUT") throw new ApiError("Session expired.", 401);
+      return null;
+    }
+    if (path === "/pilot/activities/challenge/hints") return { remaining: 5, reviewed: [], ai_hints: [] };
+    throw new Error(`Unexpected request ${path}`);
+  });
+  render(<Arena activityId="challenge" />);
+  const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: /code editor/i });
+  await waitFor(() => expect(editor.readOnly).toBe(false));
+  fireEvent.change(editor, { target: { value: "print(7)" } });
+  const signIn = await screen.findByRole("link", { name: "Sign in again" }, { timeout: 4000 });
+  expect(signIn.getAttribute("href")).toBe("/onboarding?mode=signin&redirect=%2Farena%2Fchallenge");
+  expect(localStorage.getItem("bytequest:draft:student:challenge")).toContain("print(7)");
+  expect(vi.mocked(apiRequest).mock.calls.some(([path]) => path === "/submission-jobs")).toBe(false);
+});
+
 it.each([
   [true, "Run sample", "Run sample again"],
   [false, "Submit for grading", "Try submitting again"],

@@ -5,7 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useShellProfile } from "@/components/app-shell";
 import { BadgeUnlockBanner } from "@/components/badge-unlock-banner";
 import { SuccessCelebration } from "@/components/success-celebration";
-import { apiRequest, getErrorMessage } from "@/lib/api";
+import { PracticeResult, PracticeSignInLink, useNextPracticeAction } from "@/components/practice-result";
+import { questMapExit, useStudentPractice } from "@/components/student-practice-navigation";
+import { ApiError, apiRequest, getErrorMessage } from "@/lib/api";
 import { celebrationFor } from "@/lib/celebration";
 import { newRequestId } from "@/lib/network";
 import { readQuizDraft, saveQuizDraft } from "@/lib/practice-drafts";
@@ -50,6 +52,8 @@ export default function QuizView({ activityId }: { activityId: string }) {
 }
 
 function StudentQuiz({ activityId, studentId }: { activityId: string; studentId: string }) {
+  const exit = useStudentPractice()?.exit ?? questMapExit;
+  const backAction = { href: exit.href, label: `Back to ${exit.label}`, restore: true };
   const [quest, setQuest] = useState<Quest | null>(null);
   const [trackActivities, setTrackActivities] = useState<Quest[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -57,10 +61,13 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
   const [isReviewing, setIsReviewing] = useState(false);
   const [showAttemptReview, setShowAttemptReview] = useState(false);
   const [result, setResult] = useState<(QuizResult & { submittedAt: number }) | null>(null);
+  const nextAction = useNextPracticeAction(result?.is_successful ? activityId : undefined, result?.attempt_id);
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [isError, setIsError] = useState(false);
+  const [needsSignIn, setNeedsSignIn] = useState(false);
+  const [hasPendingResult, setHasPendingResult] = useState(false);
   const submissionKey = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
   const focusHeadingOnMount = useRef(false);
@@ -90,6 +97,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
         const questions = target.quiz_questions ?? [];
         const { answers: savedAnswers, submissionKey: savedKey } = readQuizDraft(studentId, target.id, questions);
         submissionKey.current = savedKey;
+        setHasPendingResult(Boolean(savedKey));
         if (Object.keys(savedAnswers).length > 0) {
           const unanswered = questions.findIndex(({ id }) => !Object.hasOwn(savedAnswers, id));
           setAnswers(savedAnswers);
@@ -98,6 +106,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
         }
       } catch (error) {
         if (active) {
+          setNeedsSignIn(error instanceof ApiError && error.status === 401);
           setIsError(true);
           setMessage(getErrorMessage(error));
         }
@@ -112,9 +121,10 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
   }, [activityId, studentId]);
 
   function handleSelectOption(questionId: string, optionKey: string) {
-    if (inFlight.current || answers[questionId] === optionKey) return;
+    if (inFlight.current || quest?.is_closed || answers[questionId] === optionKey) return;
     const next = { ...answers, [questionId]: optionKey };
     submissionKey.current = undefined;
+    setHasPendingResult(false);
     setAnswers(next);
     if (quest) saveQuizDraft(studentId, quest.id, { answers: next });
     setMessage("");
@@ -149,7 +159,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
   }
 
   async function handleSubmitQuiz() {
-    if (!quest || inFlight.current) return;
+    if (!quest || inFlight.current || (quest.is_closed && !submissionKey.current)) return;
     const questions = quest.quiz_questions ?? [];
     const unanswered = questions.filter((q) => !answers[q.id]);
     if (unanswered.length > 0) {
@@ -162,6 +172,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
     inFlight.current = true;
     const key = submissionKey.current ?? newRequestId();
     submissionKey.current = key;
+    setHasPendingResult(true);
     saveQuizDraft(studentId, quest.id, { answers, submissionKey: key });
     setSubmitting(true);
     setMessage("");
@@ -178,11 +189,19 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
       if (!response?.attempt_id) throw new Error("The quiz result could not be read. Submit again to recover it.");
       focusHeadingOnMount.current = true;
       setResult({ ...response, submittedAt: performance.timeOrigin + performance.now() });
+      setHasPendingResult(false);
       setQuest((current) => current && { ...current, is_completed: current.is_completed || response.is_successful });
       if (readQuizDraft(studentId, quest.id, questions).submissionKey === key) {
         saveQuizDraft(studentId, quest.id, null);
       }
     } catch (error) {
+      setNeedsSignIn(error instanceof ApiError && error.status === 401);
+      if (error instanceof ApiError && error.status === 409 && error.message === "This quiz is closed for submissions.") {
+        setQuest((current) => current && { ...current, is_closed: true });
+        submissionKey.current = undefined;
+        setHasPendingResult(false);
+        saveQuizDraft(studentId, quest.id, { answers });
+      }
       setIsError(true);
       setMessage(getErrorMessage(error));
     } finally {
@@ -194,6 +213,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
   function handleRetryQuiz() {
     focusHeadingOnMount.current = true;
     submissionKey.current = undefined;
+    setHasPendingResult(false);
     setAnswers({});
     setResult(null);
     setShowAttemptReview(false);
@@ -221,9 +241,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
     currentActivityIndex >= 0 && currentActivityIndex < trackActivities.length - 1
       ? trackActivities[currentActivityIndex + 1]
       : null;
-  const nextPracticeActivity = currentActivityIndex < 0 ? undefined : trackActivities
-    .slice(currentActivityIndex + 1)
-    .find((activity) => !activity.is_closed && !activity.is_completed);
+  const retryAction = { label: "Retry quiz", onClick: handleRetryQuiz };
 
   return (
     <div className="page-shell quiz-page">
@@ -273,17 +291,25 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
       ) : message && !quest ? (
         <section className="panel">
           <p className={`notice ${isError ? "error" : ""}`} role="status">{message}</p>
-          <Link className="button button-primary" href="/onboarding">Sign in</Link>
+          {needsSignIn ? <PracticeSignInLink path={`/quiz/${activityId}`} /> :
+            <Link className="button button-primary" href={exit.href} scroll={false}>Back to {exit.label}</Link>}
+        </section>
+      ) : quest?.is_closed && !result && !hasPendingResult ? (
+        <section className="panel">
+          <h2>Quiz closed for submissions</h2>
+          <p>This concept check is no longer accepting answers.</p>
+          <Link className="button button-primary" href={exit.href} scroll={false}>Back to {exit.label}</Link>
         </section>
       ) : quest && questions.length === 0 ? (
         <section className="panel empty-state">
           <h2>No quiz questions available</h2>
           <p>This quiz does not have any questions published yet. Check back soon or return to the quest map.</p>
-          <Link className="button button-primary" href="/quests">Back to quest map</Link>
+          <Link className="button button-primary" href={exit.href} scroll={false}>Back to {exit.label}</Link>
         </section>
       ) : quest && (
         <div className="quiz-activity-container">
           {message && <p className={`notice ${isError ? "error" : ""}`} role={isError ? "alert" : "status"}>{message}</p>}
+          {needsSignIn && <PracticeSignInLink path={`/quiz/${activityId}`} />}
 
           {/* Result Summary View */}
           {result && showAttemptReview ? (
@@ -308,31 +334,23 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
                 })}
               </ol>
               <div className="form-actions">
-                <button type="button" className="button button-primary" onClick={handleRetryQuiz}>Retry quiz</button>
+                {!quest.is_closed && <button type="button" className="button button-primary" onClick={handleRetryQuiz}>Retry quiz</button>}
                 <button type="button" className="button button-outline" onClick={() => openAttemptReview(false)}>Back to results</button>
               </div>
             </section>
           ) : result ? (
-            <section ref={resultRef} className="panel quiz-step-card" aria-labelledby="quiz-result-heading">
-              <div className="quiz-step-header quiz-outcome-heading">
-                <h2 id="quiz-result-heading" ref={focusHeading} tabIndex={-1}>
-                  {result.is_successful ? "Quiz passed" : "Quiz not passed"} · {result.correct_answers} of {result.total_questions} correct
-                </h2>
-                <SuccessCelebration
+            <PracticeResult cardRef={resultRef} className="panel quiz-step-card" id="quiz-result-heading" level="h2" headingRef={focusHeading}
+              heading={`${result.is_successful ? "Quiz passed" : "Quiz not passed"} · ${result.correct_answers} of ${result.total_questions} correct`}
+              score={result.score_percentage} passMark={QUIZ_PASS_PERCENT} xp={result.xp_awarded} passed={result.is_successful}
+              attempt={result.attempt_number} primary={result.is_successful || quest.is_closed ? backAction : retryAction}
+              secondary={result.is_successful
+                ? [...(nextAction ? [nextAction] : []), ...(!quest.is_closed ? [retryAction] : [])]
+                : quest.is_closed ? [] : [backAction]}
+              celebration={<SuccessCelebration
                   celebrationKey={`quiz:${result.attempt_id ?? `${quest.id}:${result.submittedAt}`}`}
                   {...celebrationFor(result)}
                   originRef={resultRef}
-                />
-              </div>
-              <p className="panel-subtitle">
-                Score <strong>{result.score_percentage}%</strong>.
-                {result.xp_awarded > 0
-                  ? ` +${result.xp_awarded} XP earned.`
-                  : result.is_successful
-                    ? " You already earned the completion XP."
-                    : ` Pass mark ${QUIZ_PASS_PERCENT}%.`}
-              </p>
-
+                />}>
               {result.level_up && result.new_level ? (
                 <p className="reward-news is-level" role="status">Level up! You reached Level {result.new_level}.</p>
               ) : null}
@@ -343,27 +361,12 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
                 bonusXp={result.badge_xp_awarded}
               />
 
-              <div className="form-actions">
-                {result.is_successful && (
-                  <Link href={nextPracticeActivity ? getActivityHref(nextPracticeActivity) : "/quests"} className="button button-primary">
-                    {nextPracticeActivity
-                      ? `Next activity: ${nextPracticeActivity.title || nextPracticeActivity.topic_concept}`
-                      : "Back to Quest Map"}
-                  </Link>
-                )}
-                <button type="button" className={`button ${result.is_successful ? "button-outline" : "button-primary"}`} onClick={handleRetryQuiz}>
-                  Retry quiz
-                </button>
-                {reviewedQuestions.length > 0 && (
+              {reviewedQuestions.length > 0 && <div className="form-actions">
                   <button type="button" className="button button-outline" onClick={() => openAttemptReview(true)}>
                     Review this attempt
                   </button>
-                )}
-                {(!result.is_successful || nextPracticeActivity) && (
-                  <Link href="/quests" className="button button-quiet">Back to Quest Map</Link>
-                )}
-              </div>
-            </section>
+              </div>}
+            </PracticeResult>
           ) : isReviewing ? (
             /* Review Mode View */
             <section className="panel quiz-step-card" aria-labelledby="review-heading">
@@ -437,7 +440,7 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
                   disabled={submitting || unansweredCount > 0}
                   onClick={() => void handleSubmitQuiz()}
                 >
-                  {submitting ? "Submitting quiz…" : "Submit quiz for grading"}
+                  {submitting ? "Submitting quiz…" : quest.is_closed ? "Recover result" : "Submit quiz for grading"}
                 </button>
               </div>
             </section>

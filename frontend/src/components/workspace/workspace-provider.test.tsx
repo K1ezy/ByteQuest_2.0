@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { AccessibilityProvider } from "@/components/accessibility-provider";
 import { AppShell } from "@/components/app-shell";
+import { useStudentPractice } from "@/components/student-practice-navigation";
 import { MenuPositionSetting } from "@/components/workspace/dockable-navigation";
 import { authReturnTo, questRedirect } from "@/lib/navigation";
 import type { Profile } from "@/lib/types";
@@ -16,7 +17,7 @@ vi.mock("@/hooks/use-sign-out", () => ({ useSignOut: () => ({ signOut: vi.fn() }
 
 const admin = { id: "admin-a", role: "admin", workshop_languages: ["python"] } as Profile;
 const student = { ...admin, id: "student-b", role: "student" } as Profile;
-afterEach(() => { cleanup(); route.path = "/admin/accounts"; route.search = ""; });
+afterEach(() => { cleanup(); sessionStorage.clear(); window.history.replaceState(null, "", "/"); route.path = "/admin/accounts"; route.search = ""; });
 
 it("renders the role's destinations once, with the current page marked", () => {
   const view = render(<AppShell profile={admin}><p>Course screen</p></AppShell>);
@@ -105,20 +106,47 @@ it("resolves legacy role links and retains workshop filters", () => {
   expect(questRedirect(new URLSearchParams("group=one&category=code-challenge"))).toBe("/workshops?group=one&category=code-challenge");
 });
 
+it("marks Progress current on learning tabs and Memory Check", () => {
+  route.path = "/profile"; route.search = "tab=mastery";
+  const view = render(<AppShell profile={student}><p>Mastery</p></AppShell>);
+  const progress = () => within(screen.getByRole("navigation", { name: "Student navigation" })).getByRole("link", { name: /Progress/ });
+  expect(progress().getAttribute("href")).toBe("/profile?tab=activity");
+  expect(progress().getAttribute("aria-current")).toBe("page");
+  route.search = "tab=account";
+  view.rerender(<AppShell profile={student}><p>Account</p></AppShell>);
+  expect(progress().hasAttribute("aria-current")).toBe(false);
+  route.path = "/reviews/review-1"; route.search = "";
+  view.rerender(<AppShell profile={student}><p>Memory Check</p></AppShell>);
+  expect(progress().getAttribute("aria-current")).toBe("page");
+});
+
 it("returns a focus page to the filtered list it was opened from", () => {
+  function AcceptSubmission() {
+    const practice = useStudentPractice();
+    return <button onClick={() => practice?.trackJob({ id: "job-1", status: "completed" }, "/arena/quest-1")}>Accept submission</button>;
+  }
+  function activityLink(href: string) {
+    return <a href={href} onClick={(event) => event.preventDefault()}>Open activity</a>;
+  }
   route.path = "/quests"; route.search = "category=code-challenge";
-  const view = render(<AppShell profile={student}><p>Quest screen</p></AppShell>);
+  window.history.replaceState(null, "", "/quests?category=code-challenge");
+  const view = render(<AppShell profile={student}>{activityLink("/arena/quest-1")}</AppShell>);
+  fireEvent.click(screen.getByRole("link", { name: "Open activity" }));
   route.path = "/arena/quest-1"; route.search = "";
-  view.rerender(<AppShell profile={student}><p>Arena</p></AppShell>);
+  view.rerender(<AppShell profile={student}><AcceptSubmission /></AppShell>);
   expect(screen.getByRole("link", { name: "Back to Quest Map" }).getAttribute("href")).toBe("/quests?category=code-challenge");
   // Submission status is part of the attempt, so the next challenge still returns to the list.
+  fireEvent.click(screen.getByRole("button", { name: "Accept submission" }));
   route.path = "/submissions/job-1";
-  view.rerender(<AppShell profile={student}><p>Status</p></AppShell>);
+  view.rerender(<AppShell profile={student}>{activityLink("/arena/quest-2")}</AppShell>);
+  fireEvent.click(screen.getByRole("link", { name: "Open activity" }));
   route.path = "/arena/quest-2";
   view.rerender(<AppShell profile={student}><p>Arena</p></AppShell>);
   expect(screen.getByRole("link", { name: "Back to Quest Map" }).getAttribute("href")).toBe("/quests?category=code-challenge");
   route.path = "/workshops/w-1/activities";
-  view.rerender(<AppShell profile={student}><p>Workshop</p></AppShell>);
+  window.history.replaceState(null, "", route.path);
+  view.rerender(<AppShell profile={student}>{activityLink("/quiz/quest-3")}</AppShell>);
+  fireEvent.click(screen.getByRole("link", { name: "Open activity" }));
   route.path = "/quiz/quest-3";
   view.rerender(<AppShell profile={student}><p>Quiz</p></AppShell>);
   expect(screen.getByRole("link", { name: "Back to Workshops" }).getAttribute("href")).toBe("/workshops/w-1/activities");
