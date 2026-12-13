@@ -58,6 +58,8 @@ When a student finishes a session:
 4. Rehearse the 30-student burst against the authorized rehearsal VPS API. Record queue wait, execution and end-to-end time separately. During separate recovery checks, restart a stopped worker and restore a briefly unavailable Judge0. Follow the original job through recovery and confirm one final grade and one eligible XP award.
 5. Use the isolated restore project to sign in, open a restored private PDF, confirm Workshop membership and submit another activity. Record the revision, migration, environment, operator, and evidence for each gate. [Hosted acceptance gates](SYSTEM_STATUS_AND_RELEASE_PLAN.md#5-six-gates-before-a-live-classroom-pilot)
 
+For the study navigation check, use a signed-in physical phone with a synthetic student. Open **Progress** from the rail. Filter Quest Map, open an activity below the fold, refresh it, and verify the return action restores the selected card and filters. Submit an official coding challenge, leave its result page while it grades, and open **Result ready** from the top bar. Confirm that the Passed result leads back to the origin, then repeat with Reduce Motion enabled. Record the device, browser, revision, and observed outcomes before freezing the study build.
+
 ---
 
 ## 5. Verification Commands

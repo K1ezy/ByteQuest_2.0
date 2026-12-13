@@ -18,6 +18,12 @@ Use this checklist to reconcile Chapters 1–3, their diagrams, and the evaluati
 | --- | --- | --- | --- | --- |
 | B01 | | Open | | |
 
+### December pre-pilot release record
+
+The approved celebration baseline is `bytequest-pilot-rc3` at `d08ad9b`. The student navigation and results candidate is `9ede0b0` on `codex/student-practice-ux`. Use this revision when describing the participant journey in Chapter III. It links directly to Progress, restores the same tab’s practice context, presents quiz and coding outcomes in a shared layout, and shows the latest official coding grade in the workspace. The rollout uses the existing Supabase migration set.
+
+B01 stays open until the signed-in physical-phone walkthrough is recorded against the candidate. Record the final deployed revision, configuration, and manuscript revision before participants begin. Keep that participant-facing UX fixed through data collection. [Phone walkthrough](PILOT_OPERATOR_RUNBOOK.md#4-workshop-practice-rehearsal)
+
 ## 1. Scope decisions
 
 | Item | Manuscript location or decision | Compare and reconcile | Evidence to close |
