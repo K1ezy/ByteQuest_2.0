@@ -811,6 +811,7 @@ class GradingWorkerHeartbeat(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=False)
     seen_at = Column(DateTime(timezone=True), nullable=False)
+    sandbox_ready = Column(Boolean, nullable=False, server_default=text("false"))
 
 
 class PlatformSetting(Base):

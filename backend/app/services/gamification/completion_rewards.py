@@ -6,7 +6,17 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.models.entities import ActivityAttempt, ExamAttempt, ExamItem, LearningActivity
-from app.services.attempt_visibility import learner_visible_attempt_clause
+from app.services.attempt_visibility import learner_visible_attempt_clause, practice_attempt_clause
+
+
+def is_first_practice_pass(db: Session, student_id: UUID, activity_id: UUID) -> bool:
+    """Check for an earlier practice pass before saving a pass under the student lock."""
+    return db.query(ActivityAttempt.id).filter(
+        ActivityAttempt.student_id == student_id,
+        ActivityAttempt.activity_id == activity_id,
+        ActivityAttempt.is_successful.is_(True),
+        practice_attempt_clause(),
+    ).first() is None
 
 
 def completed_activity_ids(db: Session, student_id: UUID, activity_ids: Collection[UUID]) -> set[UUID]:

@@ -30,7 +30,7 @@ from app.services.judge0.client import (
 from app.services.attempt_visibility import activity_has_opened, activity_is_closed, student_activity_clause
 from app.services.pass_mark import PRACTICE_PASS_MARK, submission_passes
 from app.services.gamification.badges import award_badges_detailed
-from app.services.gamification.completion_rewards import completed_activity_ids
+from app.services.gamification.completion_rewards import completed_activity_ids, is_first_practice_pass
 from app.services.gamification.codex import recovery_news
 from app.services.gamification.progression import grant_xp
 from app.services.gamification.sequencer import determine_next_task_rule_based
@@ -215,6 +215,7 @@ def run_code_submission(
         pass_mark_percent=activity.pass_mark_percent,
         default_mark=PRACTICE_PASS_MARK,
     ))
+    first_practice_pass = summary.is_successful and is_first_practice_pass(db, student.id, activity_id)
 
     # Official submission: compute next sequential attempt_number (Rule 5: Append-Only)
     prior_attempts_count = (
@@ -273,6 +274,7 @@ def run_code_submission(
         "mode": "official_submit",
         "attempt_id": new_attempt.id,
         "attempt_number": new_attempt.attempt_number,
+        "first_practice_pass": first_practice_pass,
         "pass_mark_percent": activity.pass_mark_percent if activity.pass_mark_percent is not None else PRACTICE_PASS_MARK,
         "xp_awarded": xp_earned,
         "new_total_xp": student.xp_points,

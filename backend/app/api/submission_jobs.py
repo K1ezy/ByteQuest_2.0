@@ -12,6 +12,7 @@ from app.core.quotas import reserve
 from app.core.security import get_current_user
 from app.services.attempt_visibility import activity_is_closed, practice_attempt_clause, student_visible_activity_clause
 from app.services.gamification.rollout import mechanic_state
+from app.services.monitoring import grading_runner_available
 from app.models.entities import (
     ActivityAttempt, ActivityKind, LearningActivity, Profile, ProgrammingLang, ReviewState, SubmissionJob, UserRole,
 )
@@ -60,12 +61,21 @@ def view(job: SubmissionJob, db: Session, student: Profile) -> dict:
         "dry_run_only": job.dry_run_only, "result": result,
         "error": job.error_message, "created_at": job.created_at,
         "attempts": job.attempts, "next_attempt_at": job.next_attempt_at,
+        "worker_available": grading_runner_available(db) if job.status in {"queued", "running"} else True,
     }
+
+
+def _require_sample_runner(db: Session) -> None:
+    if not grading_runner_available(db):
+        raise HTTPException(503, "The code runner is temporarily unavailable. You can keep editing and try again shortly.",
+                            headers={"Retry-After": "15"})
 
 
 def _retry_failed_job(job: SubmissionJob, db: Session, student_id: uuid.UUID) -> None:
     if job.status != "failed":
         return
+    if job.dry_run_only:
+        _require_sample_runner(db)
     reserve("practice_code" if job.dry_run_only else "official_submit", student_id, session=db)
     now = datetime.now(timezone.utc)
     job.status = "queued"
@@ -123,6 +133,8 @@ def submit_job(
         raise HTTPException(404, "Published challenge not found in your Workshops.")
     if not body.dry_run_only and activity_is_closed(activity, accepted_at):
         raise HTTPException(409, "This challenge is closed for submissions.")
+    if body.dry_run_only:
+        _require_sample_runner(db)
     # Practice and official work hold separate budgets, so sample runs can never
     # use up the submissions a student needs near a deadline.
     reserve("practice_code" if body.dry_run_only else "official_submit", user.id, session=db)

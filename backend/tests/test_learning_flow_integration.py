@@ -38,6 +38,7 @@ from app.api import rag_instructor
 from app.services.activity_publishing import apply_publish_rules
 from app.services.challenge_verification import verify_saved_challenge
 from app.api import reviews as reviews_api
+from app.api import submission_jobs
 from app.core import quotas
 from app.core.config import settings
 from app.core.database import get_db
@@ -142,6 +143,7 @@ def flow(monkeypatch, request):
     monkeypatch.setattr(settings, "ML_SHADOW_ENABLED", False)
     monkeypatch.setattr(quotas, "SessionLocal", new_quota_session)
     monkeypatch.setattr(submission_worker, "SessionLocal", new_session)
+    monkeypatch.setattr(submission_jobs, "grading_runner_available", lambda _: True)
     monkeypatch.setattr(chat_api, "SessionLocal", new_session)
 
     users = {
@@ -477,6 +479,7 @@ def test_instructor_gate_and_student_submission_contract(flow):
 
     dry_run = _graded_job(client, student, activity_id, "PRINT_INPUT", dry_run=True)
     assert dry_run["mode"] == "dry_run"
+    assert "first_practice_pass" not in dry_run
     assert dry_run["evaluation"]["total_test_cases"] == 2
     assert HIDDEN_INPUT not in str(dry_run) and HIDDEN_OUTPUT not in str(dry_run)
     with new_session() as db:
@@ -499,12 +502,15 @@ def test_instructor_gate_and_student_submission_contract(flow):
 
     failed = submit("FAIL")
     assert failed["attempt_number"] == 1 and failed["xp_awarded"] == 0
+    assert failed["first_practice_pass"] is False
     first_pass = submit("PRINT_INPUT")
     assert first_pass["attempt_number"] == 2 and first_pass["xp_awarded"] == 40
+    assert first_pass["first_practice_pass"] is True
     assert first_pass["evaluation"]["total_test_cases"] == 3
     assert len(first_pass["evaluation"]["test_results"]) == 2
     repeat_pass = submit("PRINT_INPUT\n# another attempt")
     assert repeat_pass["attempt_number"] == 3 and repeat_pass["xp_awarded"] == 0
+    assert repeat_pass["first_practice_pass"] is False
     assert repeat_pass["new_total_xp"] == first_pass["new_total_xp"]
 
     with new_session() as db:
@@ -589,6 +595,7 @@ def test_quiz_submission_replays_the_committed_result_without_charging_again(flo
     assert submitted.status_code == 200, submitted.text
     original = submitted.json()
     assert original["is_successful"] and original["xp_awarded"] > 0
+    assert original["first_practice_pass"] is True
 
     with new_session() as db:
         db.get(LearningActivity, activity_id).closes_at = datetime.now(timezone.utc) - timedelta(seconds=1)
@@ -612,7 +619,73 @@ def test_quiz_submission_replays_the_committed_result_without_charging_again(flo
     assert retake.status_code == 200, retake.text
     assert retake.json()["attempt_id"] != original["attempt_id"]
     assert retake.json()["attempt_number"] == 2 and retake.json()["xp_awarded"] == 0
+    assert retake.json()["first_practice_pass"] is False
     assert client.post(url, headers=headers, json=payload).json() == original
+
+
+@pytest.mark.parametrize("language", list(ProgrammingLang))
+def test_zero_xp_coding_pass_persists_first_practice_pass(flow, language):
+    client, new_session, users = flow
+    student = _token(users["student"])
+    with new_session() as db:
+        activity_id = _challenge(db, users["instructor"], reference="PRINT_INPUT")
+        activity = db.get(LearningActivity, activity_id)
+        activity.language, activity.xp_reward = language, 0
+        _published_activity(db, activity_id)
+        workshop = db.query(Workshop).join(WorkshopActivity).filter(
+            WorkshopActivity.activity_id == activity_id,
+        ).one()
+        if not db.query(WorkshopMember).filter_by(workshop_id=workshop.id, profile_id=users["student"]).first():
+            db.add(WorkshopMember(workshop_id=workshop.id, profile_id=users["student"]))
+        db.commit()
+
+    url = "/api/v1/submission-jobs"
+    headers = {**student, "Idempotency-Key": "first-practice-pass"}
+    payload = {"activity_id": str(activity_id), "source_code": "PRINT_INPUT"}
+    accepted = client.post(url, headers=headers, json=payload)
+    assert accepted.status_code == 202, accepted.text
+    job_id = accepted.json()["id"]
+    _run_queued_job(job_id)
+    completed = client.get(f"{url}/{job_id}", headers=student).json()
+    assert completed["status"] == "completed"
+    assert completed["result"]["xp_awarded"] == 0
+    assert completed["result"]["first_practice_pass"] is True
+    assert client.post(url, headers=headers, json=payload).json() == completed
+
+
+def test_quiz_first_practice_pass_ignores_a_released_exam_pass_and_a_failed_quiz(flow):
+    client, new_session, users = flow
+    now = datetime.now(timezone.utc)
+    student_id = users["student"]
+    with new_session() as db:
+        activity_id = _quiz(db, users["instructor"])
+        _published_activity(db, activity_id)
+        exam = Exam(created_by=users["instructor"], title="Historical exam",
+                    opens_at=now - timedelta(hours=2), closes_at=now - timedelta(hours=1), duration_minutes=30)
+        db.add(exam)
+        db.flush()
+        exam_attempt = ExamAttempt(exam_id=exam.id, student_id=student_id, attempt_number=1,
+                                    started_at=exam.opens_at, due_at=exam.closes_at,
+                                    submitted_at=exam.closes_at, result_released_at=now)
+        db.add(exam_attempt)
+        db.flush()
+        db.add(ActivityAttempt(student_id=student_id, activity_id=activity_id, attempt_number=1,
+                               exam_attempt_id=exam_attempt.id, is_successful=True, score_percentage=100))
+        db.commit()
+
+    url = "/api/v1/quests/submit-quiz"
+    headers = _token(student_id)
+    failed = client.post(url, headers=headers, json={
+        "activity_id": str(activity_id), "answers": {"q1": "B", "q2": "B", "q3": "B"},
+    })
+    assert failed.status_code == 200 and failed.json()["first_practice_pass"] is False
+    passed = client.post(url, headers=headers, json={
+        "activity_id": str(activity_id), "answers": {"q1": "A", "q2": "A", "q3": "A"},
+    })
+    assert passed.status_code == 200
+    assert passed.json()["attempt_number"] == 3
+    assert passed.json()["xp_awarded"] == 0
+    assert passed.json()["first_practice_pass"] is True
 
 
 def test_quest_map_reports_saved_coding_work_without_returning_source(flow):
@@ -827,11 +900,18 @@ def test_pilot_drafts_jobs_hints_and_consent_gate(flow, monkeypatch):
         json={"source": "ai", "request_key": "first-try-001"}).status_code == 409
 
     payload = {"activity_id": str(activity_id), "source_code": "PRINT_INPUT", "dry_run_only": False}
+    with monkeypatch.context() as offline:
+        offline.setattr(submission_jobs, "grading_runner_available", lambda _: False)
+        refused_sample = client.post("/api/v1/submission-jobs",
+            headers={**student, "Idempotency-Key": "offline-sample-run"}, json={**payload, "dry_run_only": True})
+        assert refused_sample.status_code == 503
+        first = client.post("/api/v1/submission-jobs",
+            headers={**student, "Idempotency-Key": "pilot-job-001"}, json=payload)
+        assert first.status_code == 202 and first.json()["worker_available"] is False
     headers = {**student, "Idempotency-Key": "pilot-job-001"}
-    first = client.post("/api/v1/submission-jobs", headers=headers, json=payload)
-    assert first.status_code == 202, first.text
     again = client.post("/api/v1/submission-jobs", headers=headers, json=payload)
     assert again.status_code == 202 and again.json()["id"] == first.json()["id"]
+    assert again.json()["worker_available"] is True
     # Official work and practice hold separate budgets, so five sample runs can
     # never use up the submissions a student needs near a deadline.
     with new_session() as quota_db:

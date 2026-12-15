@@ -31,7 +31,7 @@ from app.models.entities import (
 )
 from app.services.activity_preview import ActivityPreview, practice_preview
 from app.services.gamification.badges import UnlockedBadgeDetail, award_badges_detailed
-from app.services.gamification.completion_rewards import completed_activity_ids
+from app.services.gamification.completion_rewards import completed_activity_ids, is_first_practice_pass
 from app.services.gamification.codex import CodexResponse, codex_summary
 from app.services.gamification.mastery_map import MasteryMapResponse, first_visible_completions, mastery_map
 from app.services.gamification.progression import grant_xp
@@ -130,6 +130,7 @@ class QuizSubmissionResponse(BaseModel):
     total_questions: int
     question_feedback: list[QuizQuestionFeedback]
     is_successful: bool
+    first_practice_pass: bool = False
     xp_awarded: int
     new_total_xp: int
     new_level: int
@@ -464,6 +465,7 @@ def submit_conceptual_quiz(
     total_questions = len(questions)
     score_pct = round(correct_count / total_questions * 100.0, 2)
     is_successful = score_pct >= QUIZ_MASTERY_SCORE
+    first_practice_pass = is_successful and is_first_practice_pass(db, student.id, activity.id)
 
     attempt_count = (
         db.query(func.count(ActivityAttempt.id))
@@ -516,6 +518,7 @@ def submit_conceptual_quiz(
         total_questions=total_questions,
         question_feedback=question_feedback,
         is_successful=is_successful,
+        first_practice_pass=first_practice_pass,
         xp_awarded=xp_earned,
         new_total_xp=student.xp_points,
         new_level=student.current_level,

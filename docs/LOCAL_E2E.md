@@ -10,9 +10,24 @@ This setup uses local Supabase and the private Ubuntu VM on D: running Judge0 Ex
 
 ### One-click Windows startup
 
-Run `PREPARE-BYTEQUEST-OFFLINE.bat` once while connected and plugged in, then use `START-BYTEQUEST.bat` for normal launches. Preparation installs missing packages, starts and caches the local Supabase containers, builds the production frontend and Monaco editor locally, verifies local learning content and Judge0's Python/C++/Java runtimes, and configures a host-only Hyper-V link at `172.30.95.2`. SSH and sudo may request the Ubuntu VM password. It sets the default browser and Docker Desktop window to Windows Power saving graphics; restart those applications to apply the preference. The normal launcher starts Docker Desktop, the local Supabase services needed by ByteQuest, the Judge0 VM, FastAPI, the grading worker, and the prebuilt frontend. It checks database and Judge0 readiness before opening the sign-in screen. The local database and VM disk are preserved. AI chat and Gemini generation need internet; the local learning and grading flow does not.
+Run `PREPARE-BYTEQUEST-OFFLINE.bat` once while connected and plugged in, then use `START-BYTEQUEST.bat` for normal launches. Preparation installs missing packages, starts and caches the local Supabase containers, builds the production frontend and Monaco editor locally, verifies local learning content and Judge0's Python/C++/Java runtimes, and configures a host-only Hyper-V link at `172.30.95.2`. It sets the default browser and Docker Desktop window to Windows Power saving graphics. Restart those applications to apply the preference. The normal launcher starts Docker Desktop, local Supabase, FastAPI and the prebuilt frontend. It also starts the Judge0 VM and checks coding grading when the sandbox is reachable. AI chat and Gemini generation need internet. Local practice and grading work offline after preparation.
 
-The launcher does not reset the local database, delete virtual disks, or modify VM checkpoints. It requests Windows administrator access for Hyper-V. The prepared host-only link works without a physical network adapter; the legacy VM IP discovery remains available during preparation. If Judge0 needs its containers started inside Ubuntu, SSH may prompt for the VM password. The password and Judge0 token are not printed. The launcher checks the database through `/readyz`, verifies all three Judge0 runtimes, and reports failure details in `logs/startup-diagnostics.log`, `logs/api.err.log`, `logs/frontend.err.log`, or `logs/submission-worker.err.log`.
+The launcher preserves the database, VM disks and checkpoints. It requests Windows administrator access when it needs to start Hyper-V. The prepared host-only link works without a physical network adapter. Offline preparation can also discover the VM's current address and prompt for SSH and sudo credentials. Startup checks the database through `/readyz` and reports failure details in `logs/startup-diagnostics.log`, `logs/api.err.log`, `logs/frontend.err.log`, or `logs/submission-worker.err.log`.
+
+#### Recover Judge0 grading
+
+If the launcher says **ByteQuest is open with coding grading unavailable**, you can still sign in, browse Workshops and take concept checks. The grading worker stays up and checks Judge0 every 10 seconds while the sandbox is unavailable. Official submissions stay queued and are picked up automatically after a real sandbox test passes. New sample runs get a clear error during the outage. Offline preparation still requires a passing end-to-end grading check.
+
+On a VM that has not been set up for automatic recovery, run `pwsh -NoProfile -File .\infra\setup-judge0-autostart.ps1` from the ByteQuest folder. Enter the existing Ubuntu VM password at the terminal prompts. This enables the Judge0 boot service, adds container restart policies, and moves Judge0 to the `10.251.240.0/24` Docker subnet. The dedicated subnet prevents the overlap observed with the Hyper-V Default Switch. The setup reuses the existing Docker data volumes. Future ByteQuest launches use the host-only link and the guest service.
+
+If the service has already been installed and needs manual recovery, open the Ubuntu VM console or SSH in as `bytequest`, then run:
+
+```bash
+sudo systemctl restart bytequest-judge0.service
+sudo journalctl -u bytequest-judge0.service -n 40 --no-pager
+```
+
+Once the service is running, check Admin > Monitoring for the grading worker and the real Judge0 test. If ByteQuest itself is closed, run `START-BYTEQUEST.bat`. If the host-only address is unreachable, use [the Hyper-V recovery guide](troubleshooting/judge0-hyperv-boot-recovery-2026-10-24.md) to check the VM and rerun offline preparation.
 
 Keep Docker Desktop and the Judge0 VM running while using ByteQuest. FastAPI, the grading worker, and the production Next.js server run in the background with logs under `logs/`. For frontend development, run the launcher with `-Development`; this uses `next dev` and Uvicorn reload. Supabase can be stopped later with `supabase stop` from the repository root.
 

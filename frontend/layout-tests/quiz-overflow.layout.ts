@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { chromium, expect, test, type Page } from "@playwright/test";
 import { expectContentToFit } from "./containment";
 
 const quizId = "9ba1b933-4fac-43a8-82c3-1bcf7673c950";
@@ -27,7 +27,7 @@ const workshop = {
   archived: false, activities: [challenge, quest].map((activity) => ({ activity_id: activity.id, added_at: activity.added_at })),
 };
 
-test.beforeEach(async ({ page }, info) => {
+async function mockPracticePage(page: Page, enlarge = false) {
   await page.addInitScript(({ id, enlarge }) => {
     sessionStorage.setItem("sb-127-auth-token", JSON.stringify({
       access_token: "layout-test-token", refresh_token: "layout-test-refresh",
@@ -36,7 +36,7 @@ test.beforeEach(async ({ page }, info) => {
     if (enlarge) document.addEventListener("DOMContentLoaded", () => {
       document.documentElement.style.fontSize = "200%";
     }, { once: true });
-  }, { id: studentId, enlarge: info.project.name === "large-text" });
+  }, { id: studentId, enlarge });
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/profile/me")) {
@@ -59,6 +59,10 @@ test.beforeEach(async ({ page }, info) => {
     }
     return route.abort();
   });
+}
+
+test.beforeEach(async ({ page }, info) => {
+  await mockPracticePage(page, info.project.name === "large-text");
   await page.goto(`/quiz/${quizId}`);
 });
 
@@ -89,16 +93,31 @@ test("long prompts, selected answers and submit controls stay inside review", as
   await expect(page.locator("#question-prompt")).toBeFocused();
 });
 
-async function submitPassingQuiz(page: Page, attemptId: string, xp: number, levelUp = false) {
+async function submitPassingQuiz(
+  page: Page,
+  attemptId: string,
+  xp: number,
+  firstPass: boolean,
+  beforeSubmit?: () => Promise<void>,
+  includeReview = false,
+) {
   await page.route("**/quests/submit-quiz", (route) => route.fulfill({ json: {
     attempt_id: attemptId, score_percentage: 100, is_successful: true, xp_awarded: xp,
-    correct_answers: 2, total_questions: 2, level_up: levelUp, new_level: levelUp ? 2 : 1,
+    correct_answers: 2, total_questions: 2, first_practice_pass: firstPass,
+    level_up: true, new_level: 2,
+    ...(includeReview ? {
+      question_feedback: [
+        { question_id: "prompt", selected_option_key: "b", is_correct: true, explanation: "Python uses def to define functions." },
+        { question_id: "identifier", selected_option_key: "a", is_correct: true, explanation: "The identifier names the function." },
+      ],
+    } : {}),
   } }), { times: 1 });
   await page.getByRole("radio", { name: /def/ }).check();
   await page.getByRole("button", { name: "Next question" }).click();
   await page.getByRole("radio", { name: /A function/ }).check();
   await page.getByRole("button", { name: "Review answers" }).click();
-  await page.getByRole("button", { name: "Submit quiz for grading" }).click();
+  await beforeSubmit?.();
+  await page.getByRole("button", { name: "Submit quiz for grading" }).press("Enter");
   await expect(page.getByRole("heading", { name: "Quiz passed · 2 of 2 correct" })).toBeFocused();
 }
 
@@ -106,48 +125,105 @@ test.describe("animated quiz success", () => {
   test.use({ contextOptions: { reducedMotion: "no-preference" } });
 
   for (const result of [
-    { name: "full", xp: 25, levelUp: false, screenshotAt: 350 },
-    { name: "small", xp: 0, levelUp: false, screenshotAt: null },
-    { name: "sparkle", xp: 25, levelUp: true, screenshotAt: 360 },
+    { name: "fireworks", firstPass: true },
+    { name: "repeat pass", firstPass: false },
   ]) {
     test(`${result.name} celebration stays inside the viewport and leaves controls usable`, async ({ page }, info) => {
-      await submitPassingQuiz(page, result.name, result.xp, result.levelUp);
+      if (result.firstPass) await page.clock.install();
+      await page.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype;
+        const stroke = proto.stroke;
+        const moveTo = proto.moveTo;
+        const lineTo = proto.lineTo;
+        const starts = new Set<number>();
+        const launches = new Set<number>();
+        let startX = 0, startY = 0, lines = 0;
+        proto.moveTo = function (x, y) { startX = x; startY = y; lines = 0; return moveTo.call(this, x, y); };
+        proto.lineTo = function (x, y) { lines++; return lineTo.call(this, x, y); };
+        proto.stroke = function (...args: [] | [Path2D]) {
+          if (this.canvas.classList.contains("celebration-canvas")) {
+            if (lines === 2 && startY >= innerHeight - 4) [0.18, 0.82, 0.36, 0.66, 0.14, 0.88, 0.48, 0.28, 0.74].forEach((launch, index) => {
+              if (Math.abs(startX - innerWidth * launch) < 2.5) launches.add(index);
+            });
+            if (lines === 1) [0.25, 0.75, 0.44, 0.59, 0.20, 0.82, 0.52, 0.34, 0.67].forEach((center, index) => {
+              if (Math.abs(startX - innerWidth * center) < 2.5) starts.add(index);
+            });
+            this.canvas.dataset.rocketLaunches = String(launches.size);
+            this.canvas.dataset.fireworkBursts = String(starts.size);
+          }
+          return Reflect.apply(stroke, this, args);
+        };
+      });
+      await submitPassingQuiz(page, result.name, 0, result.firstPass,
+        result.firstPass ? () => page.clock.pauseAt(Date.now() + 100) : undefined, result.firstPass);
       const canvas = page.locator(".celebration-canvas");
       await expect(canvas).toBeVisible();
       await expect(canvas).toHaveAttribute("aria-hidden", "true");
+      await expect(canvas).toHaveAttribute("data-level", result.firstPass ? "full" : "small");
       await expect(canvas).toHaveCSS("pointer-events", "none");
+      await expect(canvas).toHaveCSS("opacity", result.firstPass ? "0.78" : "1");
       const retry = page.getByRole("button", { name: "Retry quiz" });
       const card = page.locator(".quiz-step-card");
+      await expect(card.getByText(/already earned the completion XP/)).toHaveCount(result.firstPass ? 0 : 1);
       await expectContentToFit(page, card, ["#quiz-result-heading", ".form-actions", ".form-actions > *"]);
-      // Wait for actual pixels, then verify that the heading remains clear.
-      await expect.poll(async () => canvas.evaluate((element: HTMLCanvasElement) => {
+
+      const inspectCanvasOver = (selector: string) => canvas.evaluate((element: HTMLCanvasElement, targetSelector: string) => {
         const context = element.getContext("2d")!;
-        const heading = document.querySelector("#quiz-result-heading")!.getBoundingClientRect();
+        const target = document.querySelector(targetSelector)!.getBoundingClientRect();
         const scale = element.width / window.innerWidth;
+        const left = Math.max(0, Math.round(target.left * scale));
+        const top = Math.max(0, Math.round(target.top * scale));
+        const width = Math.max(1, Math.min(element.width - left, Math.floor(target.width * scale)));
+        const height = Math.max(1, Math.min(element.height - top, Math.floor(target.height * scale)));
         const hasInk = (pixels: Uint8ClampedArray) => pixels.some((value, index) => index % 4 === 3 && value > 0);
         return {
           visible: hasInk(context.getImageData(0, 0, element.width, element.height).data),
-          overHeading: hasInk(context.getImageData(
-            Math.round(heading.x * scale), Math.round(heading.y * scale),
-            Math.max(1, Math.floor(heading.width * scale)), Math.max(1, Math.floor(heading.height * scale)),
-          ).data),
+          overTarget: hasInk(context.getImageData(left, top, width, height).data),
         };
-      }), { intervals: [16, 32, 50], timeout: 550 }).toEqual({ visible: true, overHeading: false });
-      if (info.project.name === "desktop" && result.screenshotAt !== null) {
-        await page.waitForFunction((delay) => {
-          const entry = document.querySelector<HTMLCanvasElement>(".celebration-canvas");
-          if (!entry) return false;
-          if (!entry.dataset.testStarted) entry.dataset.testStarted = String(performance.now());
-          return performance.now() - Number(entry.dataset.testStarted) >= delay;
-        }, result.screenshotAt);
-        await page.screenshot({ path: info.outputPath(`${result.name}.png`) });
-      }
-      if (result.name === "small") {
+      }, selector);
+
+      if (result.firstPass) {
+        await expect(canvas).toHaveClass(/\bis-foreground\b/);
+        await page.clock.runFor(200);
+        await expect(canvas).toHaveAttribute("data-rocket-launches", /^[1-9]$/);
+        await expect(canvas).toHaveAttribute("data-firework-bursts", "0");
+        await page.screenshot({ path: info.outputPath("fireworks-launch.png") });
+        await page.clock.runFor(860);
+        await expect(canvas).toHaveAttribute("data-firework-bursts", /^[1-9]$/);
+        await expect.poll(() => inspectCanvasOver(".quiz-step-card"), { intervals: [16, 32, 50], timeout: 550 })
+          .toEqual({ visible: true, overTarget: true });
+        await page.screenshot({ path: info.outputPath("fireworks-burst.png") });
+        await page.clock.runFor(900);
+        await expect(canvas).toHaveAttribute("data-rocket-launches", "9");
+        await expect(canvas).toHaveAttribute("data-firework-bursts", "9");
+        await expect.poll(() => inspectCanvasOver(".quiz-step-card"), { intervals: [16, 32, 50], timeout: 550 })
+          .toEqual({ visible: true, overTarget: true });
+        await page.screenshot({ path: info.outputPath("fireworks-spread.png") });
+        const reviewButton = page.getByRole("button", { name: "Review this attempt" });
+        await expect(canvas).toBeVisible();
+        await expect(reviewButton).toBeEnabled();
+        await reviewButton.scrollIntoViewIfNeeded();
+        expect(await reviewButton.evaluate((button) => {
+          const rect = button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        })).toBe(true);
+        await reviewButton.click();
+        await expect(page.getByRole("heading", { name: "Attempt review" })).toBeVisible();
+        await expect(canvas).toHaveCount(0);
+        await page.clock.resume();
+        await page.getByRole("button", { name: "Back to results" }).click();
+        await expect(page.getByRole("heading", { name: "Quiz passed · 2 of 2 correct" })).toBeVisible();
+        await expect(canvas).toHaveCount(0);
+      } else {
+        await expect(canvas).not.toHaveClass(/\bis-foreground\b/);
+        // Repeat passes stay clipped around the card so they never cross its heading.
+        await expect.poll(() => inspectCanvasOver("#quiz-result-heading"), { intervals: [16, 32, 50], timeout: 550 })
+          .toEqual({ visible: true, overTarget: false });
+        expect(await canvas.getAttribute("data-firework-bursts")).toBeNull();
         await retry.click();
         await expect(page.getByRole("radiogroup")).toBeVisible();
+        await expect(canvas).toHaveCount(0, { timeout: 3500 });
       }
-      await expect(canvas).toHaveCount(0, { timeout: 3500 });
-      if (result.name !== "small") await expect(retry).toBeEnabled();
     });
   }
 
@@ -157,19 +233,89 @@ test.describe("animated quiz success", () => {
       id: jobId, activity_id: quizId, status: "completed", dry_run_only: false,
       error: null, created_at: new Date().toISOString(),
       result: {
-        attempt_number: 1, xp_awarded: 25,
+        attempt_number: 2, xp_awarded: 0, first_practice_pass: true,
         evaluation: { is_successful: true, passed_test_cases: 3, total_test_cases: 3 },
       },
     } }));
     await page.goto(`/submissions/${jobId}`);
     const canvas = page.locator(".celebration-canvas");
     await expect(canvas).toBeVisible();
+    await expect(canvas).toHaveClass(/\bis-foreground\b/);
+    await expect(canvas).toHaveAttribute("data-level", "full");
+    await expect(canvas).toHaveCSS("pointer-events", "none");
+    await expect(canvas).toHaveCSS("opacity", "0.78");
     const card = page.getByRole("region", { name: "Submission result" });
     await expectContentToFit(page, card, ["h1", ".pilot-actions > *", ".submission-reference code"]);
-    await expect(canvas).toHaveCount(0);
+    await expect.poll(async () => canvas.evaluate((element: HTMLCanvasElement) => {
+      const context = element.getContext("2d")!;
+      const target = document.querySelector('[aria-label="Submission result"]')!.getBoundingClientRect();
+      const scale = element.width / window.innerWidth;
+      const left = Math.max(0, Math.round(target.left * scale));
+      const top = Math.max(0, Math.round(target.top * scale));
+      const width = Math.max(1, Math.min(element.width - left, Math.floor(target.width * scale)));
+      const height = Math.max(1, Math.min(element.height - top, Math.floor(target.height * scale)));
+      const hasInk = (pixels: Uint8ClampedArray) => pixels.some((value, index) => index % 4 === 3 && value > 0);
+      return {
+        visible: hasInk(context.getImageData(0, 0, element.width, element.height).data),
+        overCard: hasInk(context.getImageData(left, top, width, height).data),
+      };
+    }), { intervals: [50, 100], timeout: 2200 }).toEqual({ visible: true, overCard: true });
+    await expect(canvas).toHaveCount(0, { timeout: 3500 });
     await page.reload();
     await expect(page.getByRole("heading", { name: "Challenge passed · 3 of 3 tests passed" })).toBeVisible();
     await expect(canvas).toHaveCount(0);
+  });
+
+  test("one browser claims a first coding pass across concurrent tabs and a browser restart", async ({ baseURL }, info) => {
+    test.skip(info.project.name !== "desktop", "The storage claim is independent of viewport size.");
+    const id = "7973344d-5dd1-4811-a550-d88a7075502d";
+    const profile = info.outputPath("browser-profile");
+    const launch = () => chromium.launchPersistentContext(profile, {
+      baseURL, reducedMotion: "no-preference", executablePath: process.env.BQ_LAYOUT_BROWSER,
+    });
+    async function open(page: Page) {
+      await mockPracticePage(page);
+      await page.addInitScript(() => {
+        const add = IDBObjectStore.prototype.add;
+        IDBObjectStore.prototype.add = function (value, key) {
+          const request = add.call(this, value, key);
+          if (this.name === "results") {
+            request.addEventListener("success", () => { document.documentElement.dataset.celebrationClaim = "accepted"; });
+            request.addEventListener("error", () => { document.documentElement.dataset.celebrationClaim = request.error?.name; });
+          }
+          return request;
+        };
+      });
+      await page.route(`**/submission-jobs/${id}`, (route) => route.fulfill({ json: {
+        id, activity_id: challenge.id, status: "completed", dry_run_only: false,
+        created_at: new Date().toISOString(), result: { first_practice_pass: true,
+          evaluation: { is_successful: true, passed_test_cases: 3, total_test_cases: 3 },
+        },
+      } }));
+      await page.goto(`/submissions/${id}`);
+      await expect(page.getByRole("heading", { name: "Challenge passed · 3 of 3 tests passed" })).toBeVisible();
+      await expect(page.locator("html")).toHaveAttribute("data-celebration-claim", /accepted|ConstraintError/);
+      return page.locator("html").getAttribute("data-celebration-claim");
+    }
+
+    const first = await launch();
+    try {
+      const pages = [first.pages()[0], await first.newPage()];
+      const outcomes = await Promise.all(pages.map(open));
+      expect([...outcomes].sort()).toEqual(["ConstraintError", "accepted"]);
+      await expect(pages[outcomes.indexOf("accepted")].locator(".celebration-canvas")).toBeVisible();
+      await expect(pages[outcomes.indexOf("ConstraintError")].locator(".celebration-canvas")).toHaveCount(0);
+    } finally {
+      await first.close();
+    }
+    const reopened = await launch();
+    try {
+      const page = reopened.pages()[0];
+      expect(await open(page)).toBe("ConstraintError");
+      await expect(page.locator(".celebration-canvas")).toHaveCount(0);
+    } finally {
+      await reopened.close();
+    }
   });
 });
 
@@ -207,7 +353,7 @@ test("students can reset Quest Map filters, pass a quiz and keep practising", as
   await expect(page.getByRole("heading", { name: challenge.title })).toBeVisible();
   await page.getByRole("link", { name: /Start next quiz/ }).press("Enter");
 
-  await submitPassingQuiz(page, "first-practice-pass", 25);
+  await submitPassingQuiz(page, "first-practice-pass", 25, true);
   const result = page.getByRole("region", { name: /Quiz passed/ });
   const next = result.getByRole("link", { name: `Next up: ${challenge.title}` });
   const back = result.getByRole("link", { name: "Back to Quest Map" });
@@ -220,7 +366,7 @@ test("students can reset Quest Map filters, pass a quiz and keep practising", as
   await expect(result.getByText("+25 XP earned.")).toBeVisible();
   await result.getByRole("button", { name: "Retry quiz" }).press("Enter");
   await expect(page.locator("#question-prompt")).toBeFocused();
-  await submitPassingQuiz(page, "repeat-practice-pass", 0);
+  await submitPassingQuiz(page, "repeat-practice-pass", 0, false);
   await expect(result.getByText(/already earned the completion XP/)).toBeVisible();
   await next.press("Enter");
   await expect(page.getByRole("heading", { name: challenge.title })).toBeVisible();
@@ -391,6 +537,23 @@ test("expired and closed practice routes offer recovery without a new attempt", 
   await page.goto("/submissions/revoked-job");
   await expect(page.getByRole("heading", { name: "Submission unavailable" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Back to Quest Map" })).toHaveAttribute("href", "/quests");
+});
+
+test("an unavailable sample runner gives the editor back after the wait limit", async ({ page }) => {
+  const queued = { id: "paused-sample", activity_id: challenge.id, status: "queued",
+    dry_run_only: true, attempts: 0, worker_available: false };
+  await page.route("**/submission-jobs", (route) => route.fulfill({ json: queued }));
+  await page.route("**/submission-jobs/paused-sample", (route) => route.fulfill({ json: queued }));
+  await page.clock.install();
+  await page.goto(`/arena/${challenge.id}`);
+  const run = page.getByRole("button", { name: "Run sample", exact: true });
+  await run.click();
+  const notice = page.locator(".arena-sample-pending .notice");
+  await expect(notice.getByText(/code runner is temporarily offline/)).toBeVisible();
+  await expectContentToFit(page, notice, ["p", "button"]);
+  await page.clock.fastForward(121_000);
+  await expect(page.getByText(/The sample run timed out/)).toBeVisible();
+  await expect(run).toBeEnabled();
 });
 
 test("students can recover both types of Arena requests and return to the editor after a failed attempt", async ({ page }) => {

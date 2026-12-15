@@ -237,3 +237,11 @@ it("retries the same saved job and resumes polling from the results page", async
   expect(mocks.apiRequest).toHaveBeenNthCalledWith(2, "/submission-jobs/job-1/retry", { method: "POST" });
   expect(mocks.apiRequest).toHaveBeenNthCalledWith(3, "/submission-jobs/job-1", { signal: expect.any(AbortSignal) });
 });
+
+it("explains clearly when a queued submission is waiting because the grading worker is offline", async () => {
+  mocks.apiRequest.mockResolvedValue({ ...oldSubmission, status: "queued", worker_available: false });
+  renderStatus();
+
+  expect(await screen.findByRole("heading", { name: "Grading paused" })).toBeTruthy();
+  expect(screen.getByText("The code runner is temporarily offline.")).toBeTruthy();
+});

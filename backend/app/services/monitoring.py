@@ -67,9 +67,16 @@ QUEUE_STALL_AFTER = timedelta(minutes=3)
 HEARTBEAT_STALE_AFTER = timedelta(seconds=60)
 
 
-def record_grading_worker_heartbeat(db: Session) -> None:
-    heartbeat = insert(GradingWorkerHeartbeat).values(id=1, seen_at=func.clock_timestamp())
-    db.execute(heartbeat.on_conflict_do_update(index_elements=["id"], set_={"seen_at": func.clock_timestamp()}))
+def record_grading_worker_heartbeat(db: Session, *, sandbox_ready: bool = True) -> None:
+    state = {"seen_at": func.clock_timestamp(), "sandbox_ready": sandbox_ready}
+    heartbeat = insert(GradingWorkerHeartbeat).values(id=1, **state)
+    db.execute(heartbeat.on_conflict_do_update(index_elements=["id"], set_=state))
+
+
+def grading_runner_available(db: Session) -> bool:
+    heartbeat = db.get(GradingWorkerHeartbeat, 1)
+    return bool(heartbeat and heartbeat.sandbox_ready
+                and datetime.now(timezone.utc) - as_aware(heartbeat.seen_at) < HEARTBEAT_STALE_AFTER)
 
 
 async def _check_judge0() -> dict:

@@ -40,6 +40,9 @@
   --tier-gold-bg: #fef9c3;
   --tier-gold-ink: #854d0e;
   --tier-gold-border: #eab308;
+  --tier-platinum-bg: #eef2ff;
+  --tier-platinum-ink: #3730a3;
+  --tier-platinum-border: #818cf8;
 
   /* Palette primitives (exact Tailwind shades already used below) */
   --emerald-400: #34d399;
@@ -605,7 +608,10 @@ h1, h2, h3, p { margin-top: 0; }
   width: 100%;
   height: 100%;
   pointer-events: none;
-  z-index: 60;
+  z-index: 19;
+}
+.celebration-canvas.is-foreground {
+  opacity: 0.78;
 }
 .solve-celebration-static {
   display: inline-block;
@@ -1325,6 +1331,9 @@ html[data-contrast="high"] {
   --tier-gold-bg: #ffffff;
   --tier-gold-ink: #000000;
   --tier-gold-border: #000000;
+  --tier-platinum-bg: #ffffff;
+  --tier-platinum-ink: #000000;
+  --tier-platinum-border: #000000;
 }
 
 html[data-contrast="high"] * {
@@ -5451,6 +5460,16 @@ html[data-contrast="high"] { --chart-series: CanvasText; --chart-series-2: Canva
 .achievements-pct { font-size: 0.78rem; font-weight: 700; color: var(--ink); text-align: right; }
 .achievements-summary-bar progress { width: 100%; height: 10px; accent-color: var(--green); }
 
+.achievements-tier-strip { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; margin-bottom: 14px; }
+.achievement-tier-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 0.78rem; font-weight: 600; cursor: pointer; transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease; }
+.achievement-tier-chip strong { font-variant-numeric: tabular-nums; }
+.achievement-tier-chip.tier-bronze { background: var(--tier-bronze-bg); color: var(--tier-bronze-ink); border-color: var(--tier-bronze-border); }
+.achievement-tier-chip.tier-silver { background: var(--tier-silver-bg); color: var(--tier-silver-ink); border-color: var(--tier-silver-border); }
+.achievement-tier-chip.tier-gold { background: var(--tier-gold-bg); color: var(--tier-gold-ink); border-color: var(--tier-gold-border); }
+.achievement-tier-chip.tier-platinum { background: var(--tier-platinum-bg); color: var(--tier-platinum-ink); border-color: var(--tier-platinum-border); }
+.achievement-tier-chip[aria-pressed="true"] { box-shadow: 0 0 0 2px currentColor; }
+.achievement-tier-chip:focus-visible { outline: 2px solid var(--purple); outline-offset: 2px; }
+
 .achievements-spotlight { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; padding: 14px 16px; margin-bottom: 14px; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--green) 32%, var(--line)); background: linear-gradient(135deg, color-mix(in srgb, var(--mint) 42%, var(--surface)) 0%, var(--surface) 75%); }
 .achievements-spotlight-main { display: flex; align-items: flex-start; gap: 14px; flex: 1 1 260px; min-width: 0; }
 .achievements-spotlight-copy { display: grid; gap: 4px; flex: 1 1 0; min-width: 0; }
@@ -5468,6 +5487,7 @@ html[data-contrast="high"] { --chart-series: CanvasText; --chart-series-2: Canva
 .achievement-card { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; min-width: 0; padding: 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); transition: border-color 140ms ease, box-shadow 140ms ease; }
 .achievement-card.is-earned { border-color: color-mix(in srgb, var(--green) 34%, var(--line)); box-shadow: 0 4px 16px rgb(22 35 34 / 5%); }
 .achievement-card.is-earned.tier-gold { border-color: var(--tier-gold-border); }
+.achievement-card.is-earned.tier-platinum { border-color: var(--tier-platinum-border); background: linear-gradient(155deg, color-mix(in srgb, var(--tier-platinum-bg) 55%, var(--surface)) 0%, var(--surface) 72%); box-shadow: 0 6px 20px rgb(99 102 241 / 12%); }
 .achievement-card.is-locked { background: color-mix(in srgb, var(--paper) 65%, var(--surface)); }
 .achievement-card-top { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .achievement-emblem { flex: 0 0 52px; width: 52px; height: 52px; display: inline-flex; align-items: center; justify-content: center; border-radius: 14px; overflow: hidden; }
@@ -5483,6 +5503,7 @@ html[data-contrast="high"] { --chart-series: CanvasText; --chart-series-2: Canva
 .achievement-tier.tier-bronze { background: var(--tier-bronze-bg); color: var(--tier-bronze-ink); border-color: var(--tier-bronze-border); }
 .achievement-tier.tier-silver { background: var(--tier-silver-bg); color: var(--tier-silver-ink); border-color: var(--tier-silver-border); }
 .achievement-tier.tier-gold { background: var(--tier-gold-bg); color: var(--tier-gold-ink); border-color: var(--tier-gold-border); }
+.achievement-tier.tier-platinum { background: var(--tier-platinum-bg); color: var(--tier-platinum-ink); border-color: var(--tier-platinum-border); }
 .achievement-xp-pill { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; background: color-mix(in srgb, var(--purple-soft) 80%, var(--surface)); color: var(--purple-dark, var(--purple)); }
 .achievement-card-foot { padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
 .achievement-earned-date { font-size: 0.78rem; font-weight: 600; color: var(--green-dark); }
@@ -5497,8 +5518,10 @@ html[data-contrast="high"] { --chart-series: CanvasText; --chart-series-2: Canva
   to { opacity: 1; transform: translateY(0); }
 }
 .badge-unlock-banner { display: grid; gap: 10px; margin: 12px 0; padding: 14px 16px; border-radius: 14px; border: 1px solid var(--tier-gold-border); background: linear-gradient(135deg, color-mix(in srgb, var(--tier-gold-bg) 65%, var(--surface)) 0%, var(--surface) 80%); animation: badgeUnlockRise 220ms ease-out; }
+.badge-unlock-banner.is-platinum { border-color: var(--tier-platinum-border); background: linear-gradient(135deg, color-mix(in srgb, var(--tier-platinum-bg) 78%, var(--surface)) 0%, var(--surface) 82%); }
 .badge-unlock-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .badge-unlock-head strong { color: var(--tier-gold-ink); font-size: 0.95rem; }
+.badge-unlock-banner.is-platinum .badge-unlock-head strong { color: var(--tier-platinum-ink); }
 .badge-unlock-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .badge-unlock-item { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .badge-unlock-copy { display: grid; gap: 3px; flex: 1 1 0; min-width: 0; }

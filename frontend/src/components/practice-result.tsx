@@ -47,11 +47,11 @@ function ResultAction({ action, primary = false }: { action: Action; primary?: b
     : <button type="button" className={className} onClick={action.onClick}>{action.label}</button>;
 }
 
-export function PracticeResult({ id, heading, level, headingRef, cardRef, label, className, score, passMark, xp, passed,
+export function PracticeResult({ id, heading, level, headingRef, cardRef, label, className, score, passMark, xp, passed, firstPracticePass,
   attempt, primary, secondary, celebration, children }: {
   id: string; heading: string; level: "h1" | "h2"; headingRef?: Ref<HTMLHeadingElement>;
   cardRef: Ref<HTMLElement>; label?: string; className: string; score?: number; passMark?: number;
-  xp: number; passed: boolean; attempt?: number; primary: Action; secondary?: Action[];
+  xp: number; passed: boolean; firstPracticePass?: boolean; attempt?: number; primary: Action; secondary?: Action[];
   celebration?: ReactNode; children?: ReactNode;
 }) {
   const Heading = level;
@@ -66,7 +66,7 @@ export function PracticeResult({ id, heading, level, headingRef, cardRef, label,
       {Number.isFinite(passMark) && <span>Pass mark {passMark}%. </span>}
       {attempt !== undefined && <>Attempt {attempt}. </>}
       {xp > 0 ? <strong className="practice-xp">+{xp} XP earned.</strong>
-        : passed ? "You already earned the completion XP." : null}
+        : passed && !firstPracticePass ? "You already earned the completion XP." : null}
     </p>
     <div className="practice-result-actions pilot-actions form-actions">
       <ResultAction action={primary} primary />

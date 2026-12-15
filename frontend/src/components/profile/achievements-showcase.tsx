@@ -14,28 +14,43 @@ type StatusFilter = "all" | "earned" | "locked";
 
 const CATEGORY_LABELS: Record<BadgeCategory, string> = {
   milestones: "Milestones",
+  language_quizzes: "Language & Quizzes",
   problem_solving: "Problem Solving",
   debugging: "Debugging",
   consistency: "Consistency & Memory",
 };
 
-const CATEGORY_ORDER: BadgeCategory[] = ["milestones", "problem_solving", "debugging", "consistency"];
+const CATEGORY_ORDER: BadgeCategory[] = [
+  "milestones",
+  "language_quizzes",
+  "problem_solving",
+  "debugging",
+  "consistency",
+];
 
 const TIER_LABELS: Record<BadgeTier, string> = {
   bronze: "Bronze",
   silver: "Silver",
   gold: "Gold",
+  platinum: "Platinum",
 };
 
+const TIER_ORDER: BadgeTier[] = ["bronze", "silver", "gold", "platinum"];
+
 function normalizeCategory(value?: string): BadgeCategory {
-  if (value === "problem_solving" || value === "debugging" || value === "consistency") {
+  if (
+    value === "language_quizzes"
+    || value === "problem_solving"
+    || value === "debugging"
+    || value === "consistency"
+  ) {
     return value;
   }
   return "milestones";
 }
 
 function normalizeTier(value?: string): BadgeTier {
-  if (value === "silver" || value === "gold") return value;
+  if (value === "silver" || value === "gold" || value === "platinum") return value;
   return "bronze";
 }
 
@@ -48,6 +63,7 @@ export function AchievementsShowcase({
 }) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<BadgeCategory | "all">("all");
+  const [tierFilter, setTierFilter] = useState<BadgeTier | "all">("all");
 
   const hasCatalog = Boolean(catalog && catalog.length > 0);
   const items: BadgeProgressEntry[] = useMemo(() => {
@@ -87,6 +103,28 @@ export function AchievementsShowcase({
     return CATEGORY_ORDER.filter((cat) => present.has(cat));
   }, [items]);
 
+  const categoryCounts = useMemo(() => {
+    const counts: Partial<Record<BadgeCategory, { earned: number; total: number }>> = {};
+    for (const item of items) {
+      const entry = counts[item.category] ?? { earned: 0, total: 0 };
+      entry.total += 1;
+      if (item.earned) entry.earned += 1;
+      counts[item.category] = entry;
+    }
+    return counts;
+  }, [items]);
+
+  const tierSummary = useMemo(() => {
+    return TIER_ORDER.map((tier) => {
+      const matching = items.filter((item) => item.tier === tier);
+      return {
+        tier,
+        total: matching.length,
+        earned: matching.filter((item) => item.earned).length,
+      };
+    }).filter((entry) => entry.total > 0);
+  }, [items]);
+
   const closestLocked = useMemo(() => {
     if (!lockedItems.length) return null;
     return [...lockedItems].sort((a, b) => {
@@ -105,6 +143,7 @@ export function AchievementsShowcase({
       if (statusFilter === "earned" && !item.earned) return false;
       if (statusFilter === "locked" && item.earned) return false;
       if (categoryFilter !== "all" && item.category !== categoryFilter) return false;
+      if (tierFilter !== "all" && item.tier !== tierFilter) return false;
       return true;
     });
 
@@ -126,7 +165,7 @@ export function AchievementsShowcase({
       }
       return 0;
     });
-  }, [items, statusFilter, categoryFilter]);
+  }, [items, statusFilter, categoryFilter, tierFilter]);
 
   const summaryText = hasCatalog
     ? `${earnedItems.length} of ${items.length} earned · +${earnedXp.toLocaleString()} bonus XP`
@@ -153,6 +192,25 @@ export function AchievementsShowcase({
           </div>
         ) : null}
       </div>
+
+      {hasCatalog && tierSummary.length > 0 ? (
+        <div className="achievements-tier-strip" role="group" aria-label="Badge tiers">
+          {tierSummary.map(({ tier, earned, total }) => (
+            <button
+              key={tier}
+              type="button"
+              className={`achievement-tier-chip tier-${tier}`}
+              aria-pressed={tierFilter === tier}
+              onClick={() => setTierFilter((current) => (current === tier ? "all" : tier))}
+            >
+              <span>{TIER_LABELS[tier]}</span>
+              <strong>
+                {earned}/{total}
+              </strong>
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {hasCatalog && closestLocked ? (
         <div className="achievements-spotlight" aria-label="Closest badge to unlocking">
@@ -233,17 +291,21 @@ export function AchievementsShowcase({
               >
                 All categories
               </button>
-              {availableCategories.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  className="filter-button"
-                  aria-pressed={categoryFilter === cat}
-                  onClick={() => setCategoryFilter(cat)}
-                >
-                  {CATEGORY_LABELS[cat]}
-                </button>
-              ))}
+              {availableCategories.map((cat) => {
+                const counts = categoryCounts[cat];
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    className="filter-button"
+                    aria-pressed={categoryFilter === cat}
+                    onClick={() => setCategoryFilter(cat)}
+                  >
+                    {CATEGORY_LABELS[cat]}
+                    {counts ? ` (${counts.earned}/${counts.total})` : ""}
+                  </button>
+                );
+              })}
             </div>
           ) : null}
         </div>
@@ -260,6 +322,7 @@ export function AchievementsShowcase({
             onClick={() => {
               setStatusFilter("all");
               setCategoryFilter("all");
+              setTierFilter("all");
             }}
           >
             Show all badges

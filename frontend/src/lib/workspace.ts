@@ -1058,8 +1058,8 @@ export interface BadgeEntry {
   awarded_at: string | null;
 }
 
-export type BadgeCategory = "milestones" | "problem_solving" | "debugging" | "consistency";
-export type BadgeTier = "bronze" | "silver" | "gold";
+export type BadgeCategory = "milestones" | "language_quizzes" | "problem_solving" | "debugging" | "consistency";
+export type BadgeTier = "bronze" | "silver" | "gold" | "platinum";
 
 export interface BadgeProgressEntry {
   code: string;

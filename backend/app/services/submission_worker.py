@@ -19,10 +19,12 @@ from app.models.entities import Profile, SubmissionJob
 
 from app.services.exam_worker import claim_exam, grade_exam
 from app.services.email_worker import deliver_one
+from app.services.judge0.client import Judge0UnavailableError, judge0_circuit_breaker, judge0_client
 from app.services.monitoring import record_grading_worker_heartbeat
 from app.services.submission_claims import SubmissionClaim, finish_submission, lock_submission_claim
 
 logger = logging.getLogger(__name__)
+SANDBOX_RETRY_SECONDS = 10
 
 
 def compute_submission_fingerprint(user_id: str, activity_id: str, source_code: str) -> str:
@@ -126,7 +128,8 @@ def claim(job_id: str | None = None) -> SubmissionClaim | None:
         return owned
 
 
-def run_one(owned: SubmissionClaim) -> None:
+def run_one(owned: SubmissionClaim) -> bool:
+    """Grade the claim and report whether the sandbox needs a health check."""
     with SessionLocal() as db:
         job = db.query(SubmissionJob).filter(
             SubmissionJob.id == owned.job_id,
@@ -134,7 +137,8 @@ def run_one(owned: SubmissionClaim) -> None:
             SubmissionJob.claim_token == owned.token,
         ).first()
         if job is None:
-            return
+            return False
+        sandbox_interrupted = False
         try:
             user = db.get(Profile, job.student_id)
             result = run_code_submission(
@@ -150,9 +154,10 @@ def run_one(owned: SubmissionClaim) -> None:
                 if job is not None:
                     finish_submission(job, jsonable_encoder(result))
                     db.commit()
-            return
+            return False
         except HTTPException as exc:
             retryable = exc.status_code >= 500
+            sandbox_interrupted = exc.status_code in (502, 503)
             retry_after = (exc.headers or {}).get("Retry-After", "")
             error = str(exc.detail)[:500]
         except Exception:
@@ -163,7 +168,7 @@ def run_one(owned: SubmissionClaim) -> None:
         db.rollback()
         job = lock_submission_claim(db, owned)
         if job is None:
-            return
+            return sandbox_interrupted
         now = datetime.now(timezone.utc)
         retryable = retryable and job.attempts < settings.SUBMISSION_MAX_RETRIES
         job.status = "queued" if retryable else "failed"
@@ -174,11 +179,12 @@ def run_one(owned: SubmissionClaim) -> None:
         job.error_message = error
         job.updated_at = now
         db.commit()
+        return sandbox_interrupted
 
 
-def _write_heartbeat() -> None:
+def _write_heartbeat(sandbox_ready: bool) -> None:
     with SessionLocal.begin() as db:
-        record_grading_worker_heartbeat(db)
+        record_grading_worker_heartbeat(db, sandbox_ready=sandbox_ready)
 
 
 async def main() -> None:
@@ -190,14 +196,20 @@ async def main() -> None:
     # Keep a slot available for practice whenever the worker has more than one slot.
     exam_limit = min(settings.EXAM_GRADING_CONCURRENCY, max(1, settings.SUBMISSION_WORKER_CONCURRENCY - 1))
     next_heartbeat = 0.0
+    sandbox_ready = False
+    next_sandbox_probe = 0.0
 
     async def process(kind: str, item_id) -> None:
-        nonlocal active, active_exams
+        nonlocal active, active_exams, sandbox_ready, next_sandbox_probe, next_heartbeat
         try:
             if kind == "exam":
                 await anyio.to_thread.run_sync(grade_exam, item_id)
             else:
-                await anyio.to_thread.run_sync(run_one, item_id)
+                interrupted = await anyio.to_thread.run_sync(run_one, item_id)
+                if interrupted and sandbox_ready:
+                    sandbox_ready = False
+                    next_sandbox_probe = 0.0
+                    next_heartbeat = 0.0
         except Exception:
             logger.exception("Grading worker failed for %s %s; recovery will retry.", kind, item_id)
         finally:
@@ -210,17 +222,34 @@ async def main() -> None:
             if monotonic() >= next_heartbeat:
                 next_heartbeat = monotonic() + 15
                 try:
-                    await anyio.to_thread.run_sync(_write_heartbeat)
+                    await anyio.to_thread.run_sync(_write_heartbeat, sandbox_ready)
                 except SQLAlchemyError as exc:
                     logger.warning("Could not write grading worker heartbeat (%s).", type(exc).__name__)
+            if not sandbox_ready and monotonic() >= next_sandbox_probe:
+                try:
+                    sandbox_ready = await judge0_client.check_execution()
+                except Judge0UnavailableError:
+                    sandbox_ready = False
+                next_sandbox_probe = monotonic() + SANDBOX_RETRY_SECONDS
+                if sandbox_ready:
+                    judge0_circuit_breaker.record_success()
+                    logger.info("Judge0 execution verified. Resuming grading queue.")
+                    try:
+                        await anyio.to_thread.run_sync(_write_heartbeat, True)
+                    except SQLAlchemyError as exc:
+                        logger.warning("Could not write grading worker heartbeat (%s).", type(exc).__name__)
             try:
                 if active >= settings.SUBMISSION_WORKER_CONCURRENCY:
                     await anyio.sleep(0.1)
                     continue
-                exam_id = await anyio.to_thread.run_sync(claim_exam) if prefer_exam and active_exams < exam_limit else None
-                job_id = await anyio.to_thread.run_sync(claim) if not exam_id else None
-                if not job_id and not exam_id and active_exams < exam_limit and not prefer_exam:
-                    exam_id = await anyio.to_thread.run_sync(claim_exam)
+                exam_id = job_id = None
+                if sandbox_ready:
+                    if prefer_exam and active_exams < exam_limit:
+                        exam_id = await anyio.to_thread.run_sync(claim_exam)
+                    if not exam_id:
+                        job_id = await anyio.to_thread.run_sync(claim)
+                    if not job_id and not exam_id and active_exams < exam_limit and not prefer_exam:
+                        exam_id = await anyio.to_thread.run_sync(claim_exam)
                 sent = False
                 if not exam_id and not job_id and active == 0:
                     sent = await anyio.to_thread.run_sync(deliver_one)

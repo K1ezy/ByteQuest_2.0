@@ -8,10 +8,14 @@ if errorlevel 1 (
     exit /b 1
 )
 
-pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0infra\start-bytequest.ps1"
+pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0infra\start-bytequest.ps1" %*
 set "exitCode=%ERRORLEVEL%"
 
-if not "%exitCode%"=="0" (
+if "%exitCode%"=="2" (
+    echo.
+    echo ByteQuest opened, but coding grading needs attention. Press any key to close this window.
+    pause >nul
+) else if not "%exitCode%"=="0" (
     echo.
     echo ByteQuest startup stopped. Read the message above, then press any key to close this window.
     pause >nul

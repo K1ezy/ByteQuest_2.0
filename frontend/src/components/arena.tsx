@@ -56,9 +56,12 @@ interface SubmissionJob {
   attempts: number;
   result: SubmissionResponse | null;
   error: string | null;
+  worker_available?: boolean;
 }
 
 type SampleRun = { key: string; id: string; sourceCode: string };
+const SAMPLE_WAIT_LIMIT_MS = 120_000;
+const SUBMISSION_REQUEST_LIMIT_MS = 15_000;
 
 function readSampleRun(key: string): SampleRun | null {
   try {
@@ -76,6 +79,7 @@ function removeStoredRun(key: string) {
 
 function sampleRunStatus(job: SubmissionJob) {
   if (job.status === "running") return "Grading sample run";
+  if (job.worker_available === false) return "Sample run paused";
   return job.attempts > 0 ? "Sample grading will retry" : "Sample run queued";
 }
 
@@ -166,6 +170,8 @@ export default function Arena({ activityId }: { activityId: string }) {
   const [sending, setSending] = useState<"run" | "submit" | "">("");
   const [sampleRun, setSampleRun] = useState<SampleRun | null>(null);
   const [sampleStatus, setSampleStatus] = useState("");
+  const [sampleWorkerOffline, setSampleWorkerOffline] = useState(false);
+  const [sampleDelayed, setSampleDelayed] = useState(false);
   const submissionRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
   const [needsSignIn, setNeedsSignIn] = useState(false);
@@ -224,10 +230,23 @@ export default function Arena({ activityId }: { activityId: string }) {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let delay = 1500;
+    const delayedTimer = setTimeout(() => {
+      if (!controller.signal.aborted) setSampleDelayed(true);
+    }, 20_000);
+    const deadlineTimer = setTimeout(() => {
+      stop();
+      removeStoredRun(run.key);
+      setSampleRun(null);
+      setSampleWorkerOffline(false);
+      setSampleDelayed(false);
+      setRunError({ kind: "sample", message: "The sample run timed out. Your code is saved. You can try again." });
+    }, SAMPLE_WAIT_LIMIT_MS);
 
     function stop() {
       controller.abort();
       clearTimeout(timer);
+      clearTimeout(delayedTimer);
+      clearTimeout(deadlineTimer);
     }
 
     async function checkStatus() {
@@ -239,11 +258,14 @@ export default function Arena({ activityId }: { activityId: string }) {
         }
         if (job.status === "queued" || job.status === "running") {
           setSampleStatus(sampleRunStatus(job));
-          timer = setTimeout(checkStatus, delay);
+          setSampleWorkerOffline(job.worker_available === false);
+          timer = setTimeout(checkStatus, job.worker_available === false ? 15_000 : delay);
           delay = Math.min(8000, Math.round(delay * 1.4));
           return;
         }
         if (job.status === "failed" || !job.result) throw new Error(job.error || "Sample grading failed. Try again.");
+        setSampleWorkerOffline(false);
+        setSampleDelayed(false);
         showSampleResult(job.result, run.sourceCode);
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -260,6 +282,8 @@ export default function Arena({ activityId }: { activityId: string }) {
         setRunError({ kind: "sample", message });
         setAnnouncement(`Sample run failed: ${message}`);
       }
+      setSampleWorkerOffline(false);
+      setSampleDelayed(false);
       removeStoredRun(run.key);
       setSampleRun(null);
     }
@@ -272,6 +296,16 @@ export default function Arena({ activityId }: { activityId: string }) {
       window.removeEventListener("bytequest:auth-cleared", stop);
     };
   }, [activityId, pendingSample, showSampleResult, handleSessionExpiry]);
+
+  const cancelSampleRun = useCallback(() => {
+    if (!pendingSample) return;
+    removeStoredRun(pendingSample.key);
+    setSampleRun(null);
+    setSampleStatus("");
+    setSampleWorkerOffline(false);
+    setSampleDelayed(false);
+    setAnnouncement("Stopped waiting for the sample run. Your code is still saved.");
+  }, [pendingSample]);
 
   const flushDraftToServer = useCallback(
     async (nextCode: string) => {
@@ -490,7 +524,7 @@ export default function Arena({ activityId }: { activityId: string }) {
       } catch { /* Continue without session storage if the browser blocks it. */ }
       const accepted = await apiRequest<SubmissionJob>("/submission-jobs", {
         method: "POST",
-        signal: request.signal,
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(SUBMISSION_REQUEST_LIMIT_MS)]),
         headers: { "Idempotency-Key": idempotencyKey },
         body: JSON.stringify({
           activity_id: quest.id,
@@ -511,6 +545,8 @@ export default function Arena({ activityId }: { activityId: string }) {
         try { window.sessionStorage.setItem(sampleKey, JSON.stringify(run)); } catch { /* Keep watching in this tab. */ }
         setSampleRun(run);
         setSampleStatus(sampleRunStatus(accepted));
+        setSampleWorkerOffline(accepted.worker_available === false);
+        setSampleDelayed(false);
       } else if (accepted.status === "completed" && accepted.result) {
         showSampleResult(accepted.result, code);
       } else {
@@ -947,7 +983,21 @@ export default function Arena({ activityId }: { activityId: string }) {
             </div>
 
             {busy === "run" ? (
-              <p className="arena-state running"><span className="arena-spinner" aria-hidden="true" />{sampleStatus}</p>
+              <div className="arena-sample-pending">
+                <p className="arena-state running">{!sampleWorkerOffline && <span className="arena-spinner" aria-hidden="true" />}{sampleStatus}</p>
+                {pendingSample && (sampleWorkerOffline || sampleDelayed) && (
+                  <div className="notice warning" role="status">
+                    <p style={{ margin: "0 0 8px" }}>
+                      {sampleWorkerOffline
+                        ? "The code runner is temporarily offline. Your editor is ready if you want to stop waiting and keep working."
+                        : "This sample run is taking longer than usual. You can stop waiting and try again."}
+                    </p>
+                    <button type="button" className="button button-outline small" onClick={cancelSampleRun}>
+                      Stop waiting
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : runError?.kind === "sample" ? (
               <div className="arena-verdict bad">
                 <p className="arena-verdict-title"><span aria-hidden="true">!</span>Couldn’t run the sample</p>

@@ -537,7 +537,7 @@ if (Test-Path -LiteralPath $backendEnvPath -PathType Leaf) {
 # Preserve VM credentials and optional backend settings (such as Gemini API
 # credentials) while forcing database/auth endpoints to the local Supabase.
 if ([string]::IsNullOrWhiteSpace($backendSettings["JUDGE0_BASE_URL"])) {
-    $backendSettings["JUDGE0_BASE_URL"] = "http://172.20.66.12:2358"
+    $backendSettings["JUDGE0_BASE_URL"] = "http://172.30.95.2:2358"
 }
 if (-not $backendSettings.Contains("JUDGE0_API_KEY")) {
     $backendSettings["JUDGE0_API_KEY"] = ""

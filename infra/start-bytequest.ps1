@@ -227,6 +227,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 
 if (-not (Test-IsAdministrator) -and
+    -not (Test-TcpPort -ComputerName '172.30.95.2' -Port 2358 -TimeoutMilliseconds 1000) -and
     -not (Test-TcpPort -ComputerName '172.30.95.2' -Port 22 -TimeoutMilliseconds 1000)) {
     Write-Host "Requesting administrator access for Hyper-V management..."
     $scriptLiteral = ConvertTo-PowerShellLiteral -Value $PSCommandPath
@@ -238,19 +239,33 @@ if (-not (Test-IsAdministrator) -and
     if ($Development) { $elevatedCommand += " -Development" }
     $encodedCommand = ConvertTo-EncodedPowerShellCommand -Command $elevatedCommand
 
+    $elevatedProcess = $null
     try {
         $elevatedProcess = Start-Process -FilePath (Get-Command pwsh.exe -ErrorAction Stop).Source `
             -ArgumentList @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encodedCommand) `
             -Verb RunAs -PassThru -Wait
     }
     catch {
-        throw "ByteQuest needs administrator access to inspect and start its Hyper-V Judge0 VM. Approve the Windows prompt, or right-click START-BYTEQUEST.bat and choose Run as administrator. No services were started by this attempt."
+        if ($PrepareOnly) {
+            throw 'Offline preparation needs administrator access to start the Hyper-V Judge0 VM. Approve the Windows prompt and retry.'
+        }
+        Write-Warning 'Hyper-V access was unavailable. Continuing with local web and database startup.'
     }
 
-    exit $elevatedProcess.ExitCode
+    if ($elevatedProcess) { exit $elevatedProcess.ExitCode }
 }
 
+$launcherHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToUpperInvariant())))
+$startupLock = [Threading.Mutex]::new($false, "Local\ByteQuest.Startup.$launcherHash")
+$ownsStartupLock = $false
 try {
+try { $ownsStartupLock = $startupLock.WaitOne(0) }
+catch [Threading.AbandonedMutexException] { $ownsStartupLock = $true }
+if (-not $ownsStartupLock) {
+    Write-Host 'ByteQuest is already starting in another window.'
+    exit 0
+}
 $script:CurrentPhase = 'Prerequisites'
 $script:StartupClock = [System.Diagnostics.Stopwatch]::StartNew()
 $script:PhaseTimings = [ordered]@{}
@@ -306,7 +321,7 @@ Write-Step "Start Judge0 VM, Docker and the frontend in parallel"
 $phaseClock = [System.Diagnostics.Stopwatch]::StartNew()
 
 $judge0ScriptBlock = {
-    param($CommonPath, $VmName)
+    param($CommonPath, $VmName, [bool]$PrepareOnly)
 
     $outcome = [ordered]@{ VmState = $null; Address = $null; PortOpen = $false; ErrorMessage = $null }
     try {
@@ -329,8 +344,15 @@ $judge0ScriptBlock = {
 
         $deadline = (Get-Date).AddSeconds(45)
         while ($true) {
-            $address = Get-Judge0VmIPv4 -Name $VmName
-            if (-not $address) { $address = Get-Judge0VmIPv4FromNeighbor -Name $VmName }
+            $address = $null
+            if ((Test-TcpPort -ComputerName '172.30.95.2' -Port 2358 -TimeoutMilliseconds 300) -or
+                (Test-TcpPort -ComputerName '172.30.95.2' -Port 22 -TimeoutMilliseconds 300)) {
+                $address = '172.30.95.2'
+            }
+            elseif ($PrepareOnly) {
+                $address = Get-Judge0VmIPv4 -Name $VmName
+                if (-not $address) { $address = Get-Judge0VmIPv4FromNeighbor -Name $VmName }
+            }
             if ($address) { $outcome.Address = $address; break }
             if ((Get-Date) -ge $deadline) { break }
             Start-Sleep -Milliseconds 750
@@ -345,7 +367,7 @@ $judge0ScriptBlock = {
     }
     return [pscustomobject]$outcome
 }
-$judge0Job = Start-ThreadJob -Name "judge0" -ScriptBlock $judge0ScriptBlock -ArgumentList $commonPath, $Judge0VmName
+$judge0Job = Start-ThreadJob -Name "judge0" -ScriptBlock $judge0ScriptBlock -ArgumentList $commonPath, $Judge0VmName, ([bool]$PrepareOnly)
 
 # The frontend is the slowest single item in startup (Next.js has to compile the
 # route before it answers), so it goes up first and against the environment file
@@ -390,7 +412,7 @@ if ($LASTEXITCODE -ne 0) {
     if (-not $dockerDesktop) {
         throw "Docker Desktop application not found."
     }
-    Start-Process -FilePath $dockerDesktop | Out-Null
+    Start-Process -FilePath $dockerDesktop -WindowStyle Hidden | Out-Null
     Write-Host "Docker Desktop is starting; waiting for its engine..."
     # The launcher used to continue immediately and fail inside start-local.ps1,
     # forcing a second run on any cold Docker start.
@@ -448,6 +470,15 @@ if (-not $Development) {
             throw "Port 3000 is still in use, so the rebuilt frontend could not replace the old one. Stop the process using port 3000, then rerun this launcher."
         }
         $frontendStartedEarly = $false
+        $nextLockPath = Join-Path $frontendPath '.next\lock'
+        if (Test-Path -LiteralPath $nextLockPath) {
+            $activeNextBuild = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -and $_.CommandLine -match 'next(\.cmd|\s|["''])' -and $_.CommandLine -match '\bbuild\b' })
+            if ($activeNextBuild.Count -eq 0) {
+                Remove-Item -LiteralPath $nextLockPath -Force -ErrorAction SilentlyContinue
+                Write-Host 'Cleared stale frontend build lock (.next/lock).'
+            }
+        }
         $buildLog = Join-Path $logPath 'frontend-build.log'
         Push-Location $frontendPath
         try { & npm run build *> $buildLog; $buildExitCode = $LASTEXITCODE }
@@ -494,82 +525,87 @@ Add-PhaseTiming -Name "Frontend reconcile" -Clock $phaseClock
 # ---------------------------------------------------------------------------
 Write-Step "Resolve Judge0 VM address and endpoint"
 $phaseClock = [System.Diagnostics.Stopwatch]::StartNew()
-$judge0Outcome = Receive-Job -Job $judge0Job -Wait -AutoRemoveJob
-if ($null -eq $judge0Outcome -or $judge0Outcome.ErrorMessage) {
-    # Hyper-V is the one part of startup that has to work from a background
-    # thread. If it did not, repeat the same work inline before giving up, so a
-    # thread-specific quirk degrades to the old sequential behaviour instead of
-    # failing the launcher.
-    Write-Warning "Judge0 VM check did not complete in the background; retrying inline."
-    $judge0Outcome = & $judge0ScriptBlock $commonPath $Judge0VmName
-}
-if ($judge0Outcome.ErrorMessage) {
-    throw $judge0Outcome.ErrorMessage
-}
-if ($judge0Outcome.VmState -eq "already-running") {
-    Write-Host "Judge0 VM '$Judge0VmName' was already running."
-}
-else {
-    Write-Host "Judge0 VM '$Judge0VmName' is running."
-}
+$judge0Ready = $false
+try {
+    $judge0Outcome = Receive-Job -Job $judge0Job -Wait -AutoRemoveJob
+    if ($null -eq $judge0Outcome -or $judge0Outcome.ErrorMessage) {
+        # Hyper-V is the one part of startup that has to work from a background
+        # thread. If it did not, repeat the same work inline before giving up, so a
+        # thread-specific quirk degrades to the old sequential behaviour instead of
+        # failing the launcher.
+        Write-Warning "Judge0 VM check did not complete in the background; retrying inline."
+        $judge0Outcome = & $judge0ScriptBlock $commonPath $Judge0VmName ([bool]$PrepareOnly)
+    }
+    if ($judge0Outcome.ErrorMessage) {
+        throw $judge0Outcome.ErrorMessage
+    }
+    if ($judge0Outcome.VmState -eq "already-running") {
+        Write-Host "Judge0 VM '$Judge0VmName' was already running."
+    }
+    else {
+        Write-Host "Judge0 VM '$Judge0VmName' is running."
+    }
 
-$guestIPv4 = $judge0Outcome.Address
-if (-not $guestIPv4) {
-    $guestIPv4 = Read-Judge0VmIPv4FromConsole -Name $Judge0VmName
-}
+    $guestIPv4 = $judge0Outcome.Address
+    if (-not $guestIPv4) {
+        if (-not $PrepareOnly) {
+            throw 'The Judge0 VM did not answer on its host-only link at 172.30.95.2.'
+        }
+        $guestIPv4 = Read-Judge0VmIPv4FromConsole -Name $Judge0VmName
+    }
 
-$judge0Url = "http://$guestIPv4`:2358"
-$judge0PortOpen = $judge0Outcome.PortOpen
-if ($PrepareOnly) {
-    # The host-only link must be configured even when Judge0's containers are
-    # stopped. SSH on the guest is enough to install the link.
-    & (Join-Path $PSScriptRoot 'setup-judge0-offline-network.ps1') `
-        -VmName $Judge0VmName -SshUser $Judge0SshUser -CurrentIp $guestIPv4
-    $guestIPv4 = '172.30.95.2'
     $judge0Url = "http://$guestIPv4`:2358"
-    $judge0PortOpen = Test-TcpPort -ComputerName $guestIPv4 -Port 2358
-}
-if (-not $judge0PortOpen) {
-    $judge0PortOpen = Test-TcpPort -ComputerName $guestIPv4 -Port 2358
-}
-if (-not $judge0PortOpen) {
-    if (Test-TcpPort -ComputerName $guestIPv4 -Port 22) {
-        $sshCommand = Get-Command ssh.exe -ErrorAction SilentlyContinue
-        if ($sshCommand) {
-            Write-Host "Judge0 is not answering on 2358; asking the VM to bring its containers up."
-            & $sshCommand.Source -tt "$Judge0SshUser@$guestIPv4" "cd ~/judge0-v1.13.1-extra && sudo docker compose up -d"
+    $judge0PortOpen = $judge0Outcome.PortOpen
+    if ($PrepareOnly) {
+        # The host-only link must be configured even when Judge0's containers are
+        # stopped. SSH on the guest is enough to install the link.
+        & (Join-Path $PSScriptRoot 'setup-judge0-offline-network.ps1') `
+            -VmName $Judge0VmName -SshUser $Judge0SshUser -CurrentIp $guestIPv4
+        $guestIPv4 = '172.30.95.2'
+        $judge0Url = "http://$guestIPv4`:2358"
+
+        $judge0PortOpen = Test-TcpPort -ComputerName $guestIPv4 -Port 2358
+    }
+    if (-not $judge0PortOpen) {
+        $judge0PortOpen = Test-TcpPort -ComputerName $guestIPv4 -Port 2358
+    }
+    if (-not $judge0PortOpen) {
+        $waitSeconds = 8
+        if ($PrepareOnly) {
+            $waitSeconds = 60
+            & (Join-Path $PSScriptRoot 'setup-judge0-autostart.ps1') -GuestIp $guestIPv4 -SshUser $Judge0SshUser
+        }
+        $judge0PortOpen = Wait-Until -TimeoutSeconds $waitSeconds -PollMilliseconds 1000 -Condition {
+            Test-TcpPort -ComputerName $guestIPv4 -Port 2358 -TimeoutMilliseconds 800
         }
     }
-    $judge0PortOpen = Wait-Until -TimeoutSeconds 150 -PollMilliseconds 1000 -Condition {
-        Test-TcpPort -ComputerName $guestIPv4 -Port 2358 -TimeoutMilliseconds 800
-    }
-}
 
-if ($judge0PortOpen -and -not $PrepareOnly) {
-    # The guest brings its host-only address up after boot, sometimes after 2358 answers on the Wi-Fi IP.
-    $hostOnlyReady = Wait-Until -TimeoutSeconds 60 -PollMilliseconds 1000 -Condition {
-        Test-TcpPort -ComputerName '172.30.95.2' -Port 2358 -TimeoutMilliseconds 800
+    $judge0Token = Read-EnvValue -Path $backendEnvPath -Name 'JUDGE0_API_KEY'
+    if ($judge0Token -or ($PrepareOnly -and $judge0PortOpen)) {
+        # Writes JUDGE0_BASE_URL into backend/.env.local, so it must land before
+        # Uvicorn reads its environment below.
+        & $judge0ConfigScript -BaseUrl $judge0Url
     }
-    if (-not $hostOnlyReady) {
-        throw 'Judge0 is running, but its Wi-Fi-independent host-only link is unavailable. Run PREPARE-BYTEQUEST-OFFLINE.bat while connected.'
+    if (-not $judge0PortOpen) {
+        throw "Judge0 is not reachable at $judge0Url. See the Judge0 recovery steps in docs/LOCAL_E2E.md."
     }
-    $guestIPv4 = '172.30.95.2'
-    $judge0Url = "http://$guestIPv4`:2358"
+    $judge0Token = Read-EnvValue -Path $backendEnvPath -Name 'JUDGE0_API_KEY'
+    $languagesReady = $judge0Token -and (Wait-Until -TimeoutSeconds 15 -PollMilliseconds 1000 -Condition {
+        Test-Judge0Languages -BaseUrl $judge0Url -ApiToken $judge0Token
+    })
+    if (-not $languagesReady) {
+        throw "Judge0 did not return the Python, C++, and Java runtimes. Check the VM containers and its saved API token."
+    }
+    Write-Host "Judge0 is ready with Python, C++, and Java runtimes."
+    $judge0Ready = $true
 }
-
-if ($judge0PortOpen) {
-    # Writes JUDGE0_BASE_URL into backend/.env.local, so it must land before
-    # Uvicorn reads its environment below.
-    & $judge0ConfigScript -BaseUrl $judge0Url
+catch {
+    if ($PrepareOnly) { throw }
+    $warning = $_.Exception.Message
+    Add-Content -LiteralPath (Join-Path $logPath 'startup-diagnostics.log') `
+        -Value "$(Get-Date -Format o) | $script:CurrentPhase | $warning"
+    Write-Warning "Coding grading is unavailable. $warning Sign-in and concept checks can still start."
 }
-else {
-    throw "Judge0 is not reachable at $judge0Url. Open the VM console, check its containers, then run PREPARE-BYTEQUEST-OFFLINE.bat."
-}
-$judge0Token = Read-EnvValue -Path $backendEnvPath -Name 'JUDGE0_API_KEY'
-if (-not $judge0Token -or -not (Test-Judge0Languages -BaseUrl $judge0Url -ApiToken $judge0Token)) {
-    throw "Judge0 did not return the Python, C++, and Java runtimes. Check the VM containers and its saved API token."
-}
-Write-Host "Judge0 is ready with Python, C++, and Java runtimes."
 Add-PhaseTiming -Name "Judge0" -Clock $phaseClock
 
 # ---------------------------------------------------------------------------
@@ -588,7 +624,7 @@ if ($canReuseBackend) {
     Write-Host 'FastAPI and the grading worker are already running with the current code and settings.'
 }
 else {
-    Write-Host 'Starting FastAPI and the grading worker.'
+    Write-Host 'Starting FastAPI.'
     $existingApis = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "(?i)(?:-m\s+)?uvicorn\s+app\.main:app.*--port\s+$apiPort(?:\s|$)" })
     foreach ($existingApi in $existingApis) {
@@ -728,17 +764,24 @@ if ($PrepareOnly) {
     }
 }
 
-Write-Step 'Check grading end to end'
-# The same checks as Admin > Monitoring, including one real Judge0 run. A failure here warns
-# instead of stopping, because some (an exam waiting for a grading retry) are admin work, not a broken stack.
-Push-Location $backendPath
-try { & $backendPython -m scripts.check_stack_health --judge0; $stackExitCode = $LASTEXITCODE }
-finally { Pop-Location }
-if ($stackExitCode -ne 0) {
-    Write-Host 'ByteQuest started, but a grading check failed (see above). Open Admin > Monitoring before class.' -ForegroundColor Red
+$stackExitCode = 1
+if ($judge0Ready) {
+    Write-Step 'Check grading end to end'
+    Push-Location $backendPath
+    try { & $backendPython -m scripts.check_stack_health --judge0; $stackExitCode = $LASTEXITCODE }
+    finally { Pop-Location }
+}
+if ($stackExitCode -ne 0 -and $PrepareOnly) {
+    throw 'The end-to-end grading check failed. Resolve the reported issues before offline use.'
 }
 
-Write-Step "ByteQuest is ready"
+if ($stackExitCode -eq 0) {
+    Write-Step 'ByteQuest is ready'
+}
+else {
+    Write-Step 'ByteQuest is open with coding grading unavailable'
+    Write-Warning 'Check Admin > Monitoring. The worker will resume queued grading when Judge0 recovers.'
+}
 foreach ($phase in $script:PhaseTimings.Keys) {
     Write-Host ("  {0,-32} {1,6:N1}s" -f $phase, $script:PhaseTimings[$phase])
 }
@@ -748,6 +791,7 @@ if ($PrepareOnly) {
 }
 else {
     Start-Process $frontendUrl | Out-Null
+    if ($stackExitCode -ne 0) { exit 2 }
 }
 }
 catch {
@@ -756,4 +800,8 @@ catch {
     Add-Content -LiteralPath $failureLog -Value "$(Get-Date -Format o) | $script:CurrentPhase | $($_.Exception.Message)"
     Write-Host "ByteQuest stopped during '$script:CurrentPhase'. See logs/startup-diagnostics.log." -ForegroundColor Red
     throw
+}
+finally {
+    if ($ownsStartupLock) { $startupLock.ReleaseMutex() }
+    $startupLock.Dispose()
 }

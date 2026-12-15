@@ -7,6 +7,7 @@ const TIER_LABELS: Record<string, string> = {
   bronze: "Bronze",
   silver: "Silver",
   gold: "Gold",
+  platinum: "Platinum",
 };
 
 export function BadgeUnlockBanner({
@@ -23,8 +24,10 @@ export function BadgeUnlockBanner({
   const count = hasDetails ? details!.length : fallbackNames.length;
   if (count === 0) return null;
 
+  const hasPlatinum = Boolean(details?.some((badge) => badge.tier === "platinum"));
+
   return (
-    <div className="badge-unlock-banner" role="status">
+    <div className={`badge-unlock-banner${hasPlatinum ? " is-platinum" : ""}`} role="status">
       <div className="badge-unlock-head">
         <strong>{count === 1 ? "✦ Badge unlocked" : `✦ ${count} badges unlocked`}</strong>
         {bonusXp ? <span className="achievement-xp-pill">+{bonusXp} bonus XP</span> : null}

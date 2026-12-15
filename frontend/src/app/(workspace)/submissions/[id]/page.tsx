@@ -22,7 +22,9 @@ interface Job {
   dry_run_only: boolean;
   error: string | null;
   created_at: string;
+  worker_available?: boolean;
   result: {
+    first_practice_pass?: boolean;
     attempt_number?: number;
     pass_mark_percent?: number;
     xp_awarded?: number;
@@ -73,7 +75,9 @@ export default function SubmissionStatusPage() {
 
     async function refresh() {
       try {
-        const result = await apiRequest<Job>(`/submission-jobs/${id}`, { signal: request.signal });
+        const result = await apiRequest<Job>(`/submission-jobs/${id}`, {
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
+        });
         if (request.signal.aborted) return;
         setJob(result);
         setWaitedSeconds(Math.floor((Date.now() - Date.parse(result.created_at)) / 1000));
@@ -81,7 +85,7 @@ export default function SubmissionStatusPage() {
         setErrorStatus(undefined);
         if (result.status === "queued" || result.status === "running") {
           if (!result.dry_run_only) updateJob?.({ id: result.id, status: result.status });
-          timer = setTimeout(refresh, delay);
+          timer = setTimeout(refresh, result.worker_available === false ? 15_000 : delay);
           delay = Math.min(8000, Math.round(delay * 1.4));
         } else clearJob?.(id);
       } catch (cause) {
@@ -131,12 +135,14 @@ export default function SubmissionStatusPage() {
   const isFailed = job?.status === "failed";
   const isQueued = job?.status === "queued";
   const isRunning = job?.status === "running";
-  const isDelayed = (isQueued || isRunning) && waitedSeconds >= 60;
+  const isPending = isQueued || isRunning;
+  const gradingPaused = isPending && job?.worker_available === false;
+  const isDelayed = isPending && waitedSeconds >= 60;
   const heading = finished
     ? `${sample ? "Sample run complete" : passed ? "Challenge passed" : "Challenge not passed"} · ${finished.evaluation.passed_test_cases} of ${finished.evaluation.total_test_cases} ${sample ? "sample cases" : "tests"} passed`
     : isFailed
       ? sample ? "Sample run interrupted" : "Grading interrupted"
-      : sample ? "Sample run in progress" : job ? "Grading in progress" : "Checking submission status";
+      : gradingPaused ? "Grading paused" : sample ? "Sample run in progress" : job ? "Grading in progress" : "Checking submission status";
   const xp = finished?.xp_awarded ?? 0;
   const quality = finished?.quality;
   const starTip = quality ? nextStarTip(quality.stars, quality.hints_before) : null;
@@ -164,10 +170,11 @@ export default function SubmissionStatusPage() {
       </section> : job && finished && !sample ? <PracticeResult cardRef={resultCardRef} className="pilot-card" label="Submission result"
         id="coding-result-heading" level="h1" heading={heading} headingRef={focusResultHeading}
         score={finished.evaluation.score_percentage} passMark={finished.pass_mark_percent} xp={xp} passed={passed}
+        firstPracticePass={finished.first_practice_pass}
         attempt={finished.attempt_number} primary={passed ? backAction : { label: "Return to editor", href: `/arena/${job.activity_id}` }}
         secondary={passed ? [...(nextAction ? [nextAction] : []), { label: "Return to editor", href: `/arena/${job.activity_id}` }] : [backAction]}
         celebration={<SuccessCelebration celebrationKey={`job:${job.id}`}
-          {...celebrationFor({ ...finished, is_successful: passed })} originRef={resultCardRef} />}>
+          level={celebrationFor({ ...finished, is_successful: passed })} originRef={resultCardRef} />}>
         <div className="space-y-3 practice-result-feedback">
           {passed ? <>
             {quality && <div className="solve-result">
@@ -199,7 +206,12 @@ export default function SubmissionStatusPage() {
               <p>{job.error ? "The run was interrupted and will retry automatically."
                 : sample ? "Waiting to run the sample cases." : "Your submission is waiting to be graded."}</p>
             )}
-            {isDelayed && (
+            {gradingPaused && (
+              <p className="notice warning" role="status">
+                <strong>The code runner is temporarily offline.</strong> Your submission is saved. Grading will resume automatically.
+              </p>
+            )}
+            {isDelayed && !gradingPaused && (
               <p className="notice warning" role="status">
                 <strong>This is taking longer than usual.</strong> Your code is saved. If this continues, tell your instructor.
               </p>

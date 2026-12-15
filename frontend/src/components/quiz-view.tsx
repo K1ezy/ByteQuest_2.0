@@ -18,6 +18,7 @@ import type { UnlockedBadgeDetail } from "@/lib/workspace";
 const QUIZ_PASS_PERCENT = 75;
 
 interface QuizResult {
+  first_practice_pass?: boolean;
   attempt_id?: string;
   score_percentage: number;
   is_successful: boolean;
@@ -342,13 +343,14 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
             <PracticeResult cardRef={resultRef} className="panel quiz-step-card" id="quiz-result-heading" level="h2" headingRef={focusHeading}
               heading={`${result.is_successful ? "Quiz passed" : "Quiz not passed"} · ${result.correct_answers} of ${result.total_questions} correct`}
               score={result.score_percentage} passMark={QUIZ_PASS_PERCENT} xp={result.xp_awarded} passed={result.is_successful}
+              firstPracticePass={result.first_practice_pass}
               attempt={result.attempt_number} primary={result.is_successful || quest.is_closed ? backAction : retryAction}
               secondary={result.is_successful
                 ? [...(nextAction ? [nextAction] : []), ...(!quest.is_closed ? [retryAction] : [])]
                 : quest.is_closed ? [] : [backAction]}
               celebration={<SuccessCelebration
                   celebrationKey={`quiz:${result.attempt_id ?? `${quest.id}:${result.submittedAt}`}`}
-                  {...celebrationFor(result)}
+                  level={celebrationFor(result)}
                   originRef={resultRef}
                 />}>
               {result.level_up && result.new_level ? (

@@ -10,7 +10,16 @@ from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models.entities import ActivityAttempt, Badge, ConceptReview, Profile, StudentBadge
+from app.models.entities import (
+    ActivityAttempt,
+    ActivityKind,
+    Badge,
+    ConceptReview,
+    LearningActivity,
+    Profile,
+    ProgrammingLang,
+    StudentBadge,
+)
 from app.services.attempt_visibility import learner_visible_attempt_clause
 from app.services.gamification.codex import recoveries
 from app.services.gamification.progression import first_try_passes, grant_xp
@@ -36,6 +45,16 @@ BADGE_RULES: dict[str, tuple[str, int]] = {
     "ACTIVE_WEEK": ("active_days_total", 10),
     "STREAK_7": ("longest_streak", 7),
     "MEMORY_KEEPER": ("passed_reviews", 3),
+    "QUIZ_SCHOLAR": ("passed_quizzes", 5),
+    "PERFECT_QUIZ": ("perfect_quizzes", 3),
+    "PYTHON_BUILDER": ("python_passed", 5),
+    "CPP_BUILDER": ("cpp_passed", 5),
+    "JAVA_BUILDER": ("java_passed", 5),
+    "POLYGLOT_CODER": ("languages_passed", 3),
+    "CHALLENGE_ACE": ("passed_challenges", 10),
+    "HARD_MODE_HERO": ("hard_challenges_passed", 3),
+    "QUEST_LEGEND": ("distinct_passed_activities", 30),
+    "STREAK_14": ("longest_streak", 14),
 }
 
 BADGE_META_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -54,6 +73,16 @@ BADGE_META_DEFAULTS: dict[str, dict[str, Any]] = {
     "ACTIVE_WEEK": {"category": "consistency", "tier": "silver", "sort_order": 13},
     "STREAK_7": {"category": "consistency", "tier": "gold", "sort_order": 14},
     "MEMORY_KEEPER": {"category": "consistency", "tier": "silver", "sort_order": 15},
+    "QUIZ_SCHOLAR": {"category": "language_quizzes", "tier": "bronze", "sort_order": 16},
+    "PERFECT_QUIZ": {"category": "language_quizzes", "tier": "silver", "sort_order": 17},
+    "PYTHON_BUILDER": {"category": "language_quizzes", "tier": "silver", "sort_order": 18},
+    "CPP_BUILDER": {"category": "language_quizzes", "tier": "silver", "sort_order": 19},
+    "JAVA_BUILDER": {"category": "language_quizzes", "tier": "silver", "sort_order": 20},
+    "POLYGLOT_CODER": {"category": "language_quizzes", "tier": "platinum", "sort_order": 21},
+    "CHALLENGE_ACE": {"category": "problem_solving", "tier": "gold", "sort_order": 22},
+    "HARD_MODE_HERO": {"category": "problem_solving", "tier": "platinum", "sort_order": 23},
+    "QUEST_LEGEND": {"category": "milestones", "tier": "platinum", "sort_order": 24},
+    "STREAK_14": {"category": "consistency", "tier": "platinum", "sort_order": 25},
 }
 
 METRIC_ALIASES = {
@@ -72,10 +101,19 @@ METRIC_ALIASES = {
     "longest_streak": "longest_streak",
     "active_days_total": "active_days_total",
     "passed_reviews": "passed_reviews",
+    "distinct_passed_activities": "distinct_passed_activities",
+    "passed_quizzes": "passed_quizzes",
+    "perfect_quizzes": "perfect_quizzes",
+    "passed_challenges": "passed_challenges",
+    "hard_challenges_passed": "hard_challenges_passed",
+    "python_passed": "python_passed",
+    "cpp_passed": "cpp_passed",
+    "java_passed": "java_passed",
+    "languages_passed": "languages_passed",
 }
 
-VALID_CATEGORIES = {"milestones", "problem_solving", "debugging", "consistency"}
-VALID_TIERS = {"bronze", "silver", "gold"}
+VALID_CATEGORIES = {"milestones", "language_quizzes", "problem_solving", "debugging", "consistency"}
+VALID_TIERS = {"bronze", "silver", "gold", "platinum"}
 
 
 class UnlockedBadgeDetail(BaseModel):
@@ -207,6 +245,70 @@ def compute_badge_metrics(
             )
             .scalar()
             or 0
+        )
+
+    activity_metrics = {
+        "distinct_passed_activities",
+        "passed_quizzes",
+        "perfect_quizzes",
+        "passed_challenges",
+        "hard_challenges_passed",
+        "python_passed",
+        "cpp_passed",
+        "java_passed",
+        "languages_passed",
+    }
+    if targets & activity_metrics:
+        passed_rows = (
+            db.query(
+                LearningActivity.id,
+                LearningActivity.activity_type,
+                LearningActivity.language,
+                LearningActivity.difficulty_level,
+                func.max(ActivityAttempt.score_percentage).label("max_score"),
+            )
+            .join(ActivityAttempt, ActivityAttempt.activity_id == LearningActivity.id)
+            .filter(
+                ActivityAttempt.student_id == student.id,
+                ActivityAttempt.is_successful.is_(True),
+                learner_visible_attempt_clause(),
+            )
+            .group_by(
+                LearningActivity.id,
+                LearningActivity.activity_type,
+                LearningActivity.language,
+                LearningActivity.difficulty_level,
+            )
+            .all()
+        )
+        metrics["distinct_passed_activities"] = len(passed_rows)
+        metrics["passed_quizzes"] = sum(
+            1 for row in passed_rows if row.activity_type == ActivityKind.quiz
+        )
+        metrics["perfect_quizzes"] = sum(
+            1
+            for row in passed_rows
+            if row.activity_type == ActivityKind.quiz and float(row.max_score or 0.0) >= 99.99
+        )
+        metrics["passed_challenges"] = sum(
+            1 for row in passed_rows if row.activity_type == ActivityKind.challenge
+        )
+        metrics["hard_challenges_passed"] = sum(
+            1
+            for row in passed_rows
+            if row.activity_type == ActivityKind.challenge and int(row.difficulty_level or 0) >= 3
+        )
+        metrics["python_passed"] = sum(
+            1 for row in passed_rows if row.language == ProgrammingLang.python
+        )
+        metrics["cpp_passed"] = sum(
+            1 for row in passed_rows if row.language == ProgrammingLang.cpp
+        )
+        metrics["java_passed"] = sum(
+            1 for row in passed_rows if row.language == ProgrammingLang.java
+        )
+        metrics["languages_passed"] = len(
+            {row.language for row in passed_rows if row.language is not None}
         )
 
     return metrics
