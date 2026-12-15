@@ -5517,3 +5517,14 @@ html[data-contrast="high"] .achievement-card.is-locked { background: #ffffff; }
 @media (max-width: 680px) {
   .achievements-pct { text-align: left; }
 }
+
+/* Compact Question Navigator jump bar for longer (10-30 item) quizzes */
+.quiz-question-jump { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 14px; max-width: 100%; min-width: 0; }
+.quiz-jump-pill { min-width: 32px; height: 32px; padding: 0 7px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 0.78rem; font-weight: 700; line-height: 1; cursor: pointer; transition: border-color 120ms ease, background-color 120ms ease; }
+.quiz-jump-pill:hover { border-color: var(--purple); }
+.quiz-jump-pill:focus-visible { outline: 2px solid var(--purple-dark, var(--purple)); outline-offset: 2px; }
+.quiz-jump-pill.is-answered { background: color-mix(in srgb, var(--mint) 65%, var(--surface)); border-color: color-mix(in srgb, var(--green) 45%, var(--line)); color: var(--green-dark); }
+.quiz-jump-pill.is-current { background: var(--purple); border-color: var(--purple); color: #ffffff; box-shadow: 0 0 0 2px color-mix(in srgb, var(--purple) 28%, transparent); }
+html[data-contrast="high"] .quiz-jump-pill { border: 2px solid #000000; color: #000000; background: #ffffff; }
+html[data-contrast="high"] .quiz-jump-pill.is-answered { background: #dcfce7; color: #052e16; }
+html[data-contrast="high"] .quiz-jump-pill.is-current { background: #000000; color: #ffffff; }

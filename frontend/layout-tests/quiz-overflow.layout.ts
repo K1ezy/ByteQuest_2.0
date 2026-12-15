@@ -512,3 +512,33 @@ test.describe("stacked Arena navigation", () => {
     await expect(nav.locator('[aria-current="location"]')).toHaveCount(1);
   });
 });
+
+test("30-question quiz navigator pills wrap cleanly without overflow", async ({ page }) => {
+  const longQuizId = "9ba1b933-4fac-43a8-82c3-1bcf7673c951";
+  const longQuest = {
+    ...quest,
+    id: longQuizId,
+    title: "Python Fundamentals Check",
+    quiz_questions: Array.from({ length: 30 }, (_, i) => ({
+      id: `q${i + 1}`,
+      prompt: `Question ${i + 1}: What does Python evaluate for expression ${i + 1}?`,
+      options: [
+        { key: "A", text: `Option A for ${i + 1}` },
+        { key: "B", text: `Option B for ${i + 1}` },
+        { key: "C", text: `Option C for ${i + 1}` },
+        { key: "D", text: `Option D for ${i + 1}` },
+      ],
+    })),
+  };
+  await page.route("**/api/v1/quests*", async (route) => {
+    await route.fulfill({ json: [longQuest] });
+  });
+  await page.goto(`/quiz/${longQuizId}`);
+  const card = page.locator(".quiz-step-card");
+  await expect(card.locator(".quiz-question-jump")).toBeVisible();
+  await expect(card.locator(".quiz-jump-pill")).toHaveCount(30);
+  await expectContentToFit(page, card, [".quiz-step-header", ".quiz-question-jump", ".quiz-jump-pill", "#question-prompt"]);
+  await card.getByRole("radio", { name: /Option A for 1/ }).check();
+  await card.getByRole("button", { name: "Question 22 (unanswered)" }).click();
+  await expect(card.locator("#question-prompt")).toContainText("Question 22:");
+});

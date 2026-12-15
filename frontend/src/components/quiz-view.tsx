@@ -456,6 +456,27 @@ function StudentQuiz({ activityId, studentId }: { activityId: string; studentId:
                 </span>
               </div>
 
+              {questions.length >= 6 && (
+                <nav className="quiz-question-jump" aria-label="Jump to question">
+                  {questions.map((q, idx) => {
+                    const isCurrent = idx === currentQuestionIndex;
+                    const isAnswered = Boolean(answers[q.id]);
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        className={`quiz-jump-pill${isCurrent ? " is-current" : ""}${isAnswered ? " is-answered" : ""}`}
+                        aria-current={isCurrent ? "step" : undefined}
+                        aria-label={`Question ${idx + 1} (${isAnswered ? "answered" : "unanswered"})`}
+                        onClick={() => jumpToQuestion(idx)}
+                      >
+                        {idx + 1}
+                      </button>
+                    );
+                  })}
+                </nav>
+              )}
+
               <h2 key={currentQuestion.id} id="question-prompt" className="quiz-question-prompt" ref={focusHeading} tabIndex={-1}>
                 {currentQuestion.prompt}
               </h2>

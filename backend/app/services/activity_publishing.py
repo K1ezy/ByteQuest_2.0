@@ -53,8 +53,8 @@ def publication_issues(activity: LearningActivity) -> list[dict[str, str]]:
     if activity.activity_type == ActivityKind.quiz:
         try:
             questions = parse_quiz_questions(activity.quiz_questions_json)
-            if not 3 <= len(questions) <= 10:
-                raise ValueError("A published quiz must contain between 3 and 10 questions.")
+            if not 3 <= len(questions) <= 30:
+                raise ValueError("A published quiz must contain between 3 and 30 questions.")
         except ValueError as exc:
             issues.append({"code": "invalid_quiz", "message": f"Cannot publish this quiz: {exc}"})
     opens_at = as_aware(activity.opens_at)
